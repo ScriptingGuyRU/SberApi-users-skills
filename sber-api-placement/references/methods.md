@@ -116,12 +116,15 @@
   Расхождение решается прогоном (реальное поведение тула), не догадкой.
 - Страница не публикует **ни одной схемы ответа** и не приводит примеров JSON — поля
   ответа котировки (ставка, срок, идентификатор расчёта) известны только по REST-карточкам
-  (`calcId`, `rate`, `term`, ...) и по фактическому ответу.
+  (`calcId`, `interestRate`, `term`, ...) и по фактическому ответу.
 
 ---
 
 ## REST: обзор продукта placement (18 методов)
 - Источник-обзор: https://developers.sber.ru/docs/ru/sber-api/specifications/placement/placement-overview.md
+- Официальные ссылки на карточки методов — в таблицах ниже, на именах карточек (формат
+  `https://developers.sber.ru/docs/ru/sber-api/specifications/placement/<карточка>.md`;
+  имена совпадают с файлами архива `product-contracts/placement`).
 - Хосты: `https://fintech-test.sberbank.ru:9443` (песок) /
   `https://fintech.sberbank.ru:9443` (пром) / ифт-стенд через `SBERAPI_BASE_URL`
   (`https://iftfintech.testsbi.sberbank.ru:9443`).
@@ -142,8 +145,8 @@
 ### Общие для двух продуктов (сверено)
 | Метод | Адрес запроса (сверен по карточке) | Scope |
 |---|---|---|
-| Список ПКП (`get-commercial-offers`) | `GET /fintech/api/v1/placement/commercialoffers` | `DEPOSIT_REQUEST`, `MINIMUMBALANCE_REQUEST` |
-| Автокотировка ставки (`get-rate`) | `GET /fintech/api/v1/placement/interest-rate` | `DEPOSIT_REQUEST`, `MINIMUMBALANCE_REQUEST` |
+| Список ПКП ([`get-commercial-offers`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-commercial-offers.md)) | `GET /fintech/api/v1/placement/commercialoffers` | `DEPOSIT_REQUEST`, `MINIMUMBALANCE_REQUEST` |
+| Автокотировка ставки ([`get-rate`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-rate.md)) | `GET /fintech/api/v1/placement/interest-rate` | `DEPOSIT_REQUEST`, `MINIMUMBALANCE_REQUEST` |
 
 `GET /fintech/api/v1/placement/commercialoffers` — query: `page` (integer, по умолчанию 1,
 необязательный). Ответ: `result[]`, `hasNextPage`, `_links[]` (`href`, `rel` = `next`/`prev`;
@@ -167,6 +170,14 @@
 5 рабочих дней месяца; `quarterlyOneOfFirstFiveWorkingDays` — ежеквартально в первые 5 рабочих
 дней квартала; `monthFollowingCurrentCalendarPeriod` — по истечении календарного месяца, не
 позднее 5-го рабочего дня следующего месяца. Человеку показываем **расшифровку**, а не сырой код.
+
+Отдельно: в теле `POST /v2/placement/minimum-balance/application/interest-rate`
+(`open-minimum-balance-by-interest-rate-v-2`) `paymentPeriodCode` — обязательное поле со своим
+enum в верхнем регистре, и карточка даёт авторитетное соответствие его значений
+`periodicity` запроса котировки: `AT_END_OF_DURATION` = `AT_THE_END`,
+`MONTH_FOLLOWING_CURRENT_CALENDAR_PERIOD` = `AT_THE_END`,
+`EVERY_MONTH_ONE_OF_FIRST_FIVE_WORKING_DAYS` = `MONTHLY`,
+`QUARTERLY_ONE_OF_FIRST_FIVE_WORKING_DAYS` = `QUARTERLY`.
 
 `GET /fintech/api/v1/placement/interest-rate` — query (по `ParamsDetails` карточки `get-rate`):
 **обязательны 8** — `productType` (`DEPO`/`NSO`), `currency` (буквенный ISO-код, напр. `RUB`),
@@ -196,14 +207,14 @@
 ### Депозиты (`/fintech/api/v1/placement/deposit...`, scope `DEPOSIT_REQUEST`)
 | Карточка | Адрес запроса | Статус |
 |---|---|---|
-| `get-deposits` — список депозитов | `GET /fintech/api/v1/placement/deposit` | сверен |
-| `get-deposit` — детальная форма карточки депозита | `GET /fintech/api/v1/placement/deposit/{externalId}` | сверен |
-| `get-deposit-state` — статус заявления | `GET /fintech/api/v1/placement/deposit/application/{externalId}/state` | сверен |
-| `open-deposit-by-interest-rate-v-2` — заявление с автозапросом ставки | `POST /fintech/api/v2/placement/deposit/application/interest-rate` | сверен (пишущий) |
-| `open-deposit-on-individual-terms-v-2` — заявление на основании ПКП | `POST /fintech/api/v2/placement/deposit/application` | сверен (пишущий) |
-| `get-open-detail` — детальная форма заявления на открытие | `GET /fintech/api/v1/placement/deposit/application/{externalId}` | сверен |
-| `revoke-deposit` — заявление на отзыв/аннулирование | `POST /fintech/api/v1/placement/deposit/revoke` | сверен (пишущий) |
-| `get-revoke-detail` — детальная форма заявления на отзыв | `GET /fintech/api/v1/placement/deposit/revoke/{externalId}` | сверен |
+| [`get-deposits`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-deposits.md) — список депозитов | `GET /fintech/api/v1/placement/deposit` | сверен |
+| [`get-deposit`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-deposit.md) — детальная форма карточки депозита | `GET /fintech/api/v1/placement/deposit/{externalId}` | сверен |
+| [`get-deposit-state`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-deposit-state.md) — статус заявления | `GET /fintech/api/v1/placement/deposit/application/{externalId}/state` | сверен |
+| [`open-deposit-by-interest-rate-v-2`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/open-deposit-by-interest-rate-v-2.md) — заявление с автозапросом ставки | `POST /fintech/api/v2/placement/deposit/application/interest-rate` | сверен (пишущий) |
+| [`open-deposit-on-individual-terms-v-2`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/open-deposit-on-individual-terms-v-2.md) — заявление на основании ПКП | `POST /fintech/api/v2/placement/deposit/application` | сверен (пишущий) |
+| [`get-open-detail`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-open-detail.md) — детальная форма заявления на открытие | `GET /fintech/api/v1/placement/deposit/application/{externalId}` | сверен |
+| [`revoke-deposit`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/revoke-deposit.md) — заявление на отзыв/аннулирование | `POST /fintech/api/v1/placement/deposit/revoke` | сверен (пишущий) |
+| [`get-revoke-detail`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-revoke-detail.md) — детальная форма заявления на отзыв | `GET /fintech/api/v1/placement/deposit/revoke/{externalId}` | сверен |
 
 `GET /fintech/api/v1/placement/deposit` — query: `isActual` (boolean, **обязательный**),
 `beginDateFrom`, `beginDateTo`, `endDateFrom`, `endDateTo` (date, необязательные),
@@ -255,14 +266,14 @@
 ### Неснижаемый остаток (`/fintech/api/v1/placement/minimum-balance...`, scope `MINIMUMBALANCE_REQUEST`)
 | Карточка | Адрес запроса | Статус |
 |---|---|---|
-| `get-minimum-balances` — список карточек НСО | `GET /fintech/api/v1/placement/minimum-balance` | сверен |
-| `get-minimum-balance` — детальная форма карточки НСО | `GET /fintech/api/v1/placement/minimum-balance/{externalId}` | сверен |
-| `get-minimum-balance-state` — статус заявления по НСО | `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}/state` | сверен |
-| `open-minimum-balance-by-interest-rate-v-2` — заявление с автозапросом ставки | `POST /fintech/api/v2/placement/minimum-balance/application/interest-rate` | сверен (пишущий) |
-| `open-minimum-balance-on-individual-terms-v-2` — заявление на основании ПКП | `POST /fintech/api/v2/placement/minimum-balance/application` | сверен (пишущий) |
-| `get-open-minimum-balance-detail` — детальная форма заявления на открытие НСО | `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}` | сверен |
-| `revoke-minimum-balance` — заявление на аннулирование НСО | `POST /fintech/api/v1/placement/minimum-balance/revoke` | сверен (пишущий) |
-| `get-revoke-minimum-balance` — детальная форма заявления на аннулирование | `GET /fintech/api/v1/placement/minimum-balance/revoke/{externalId}` | сверен |
+| [`get-minimum-balances`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-minimum-balances.md) — список карточек НСО | `GET /fintech/api/v1/placement/minimum-balance` | сверен |
+| [`get-minimum-balance`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-minimum-balance.md) — детальная форма карточки НСО | `GET /fintech/api/v1/placement/minimum-balance/{externalId}` | сверен |
+| [`get-minimum-balance-state`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-minimum-balance-state.md) — статус заявления по НСО | `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}/state` | сверен |
+| [`open-minimum-balance-by-interest-rate-v-2`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/open-minimum-balance-by-interest-rate-v-2.md) — заявление с автозапросом ставки | `POST /fintech/api/v2/placement/minimum-balance/application/interest-rate` | сверен (пишущий) |
+| [`open-minimum-balance-on-individual-terms-v-2`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/open-minimum-balance-on-individual-terms-v-2.md) — заявление на основании ПКП | `POST /fintech/api/v2/placement/minimum-balance/application` | сверен (пишущий) |
+| [`get-open-minimum-balance-detail`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-open-minimum-balance-detail.md) — детальная форма заявления на открытие НСО | `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}` | сверен |
+| [`revoke-minimum-balance`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/revoke-minimum-balance.md) — заявление на аннулирование НСО | `POST /fintech/api/v1/placement/minimum-balance/revoke` | сверен (пишущий) |
+| [`get-revoke-minimum-balance`](https://developers.sber.ru/docs/ru/sber-api/specifications/placement/get-revoke-minimum-balance.md) — детальная форма заявления на аннулирование | `GET /fintech/api/v1/placement/minimum-balance/revoke/{externalId}` | сверен |
 
 `GET /fintech/api/v1/placement/minimum-balance` — query: `isActual` (**обязательный**,
 boolean), `beginDateFrom`/`beginDateTo`/`endDateFrom`/`endDateTo` (date), `page`
