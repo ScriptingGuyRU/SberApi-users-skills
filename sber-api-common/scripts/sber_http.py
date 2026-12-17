@@ -12,6 +12,7 @@ Python 3.8+, только стандартная библиотека. Секр�
     request(method, path, *, query=None, json_body=None, headers=None, base=None,
             timeout=30, retries=1, opener=None, config=None) -> (status, headers, body)
     mask(text_or_obj)
+    register_secret(value)                      # секрет в общий реестр маскирования
     parse_notice(body_bytes, details=False) -> dict  # cause / message / referenceId
     materialize_pem(pfx_path, password) -> str       # .p12 -> временный PEM (chmod 600)
     open_client_pem(config) -> (pem_path, is_temp)   # + close_client_pem(...) в finally
@@ -24,6 +25,12 @@ Python 3.8+, только стандартная библиотека. Секр�
     Сетевой сбой — исключение (`OSError`, `urllib.error.URLError`, `ssl.SSLError`).
     HTTP-ошибки (4xx/5xx) возвращаются как есть: `request` их не преобразует,
     разбор делает вызывающий скилл через `parse_notice`.
+
+Тело ответа с `status >= 400` замашивается НА ГРАНИЦЕ транспорта (банк печатает
+токен в тексте 401) с сохранением контракта `bytes`: доменный скилл вправе напечатать
+`print(status, body)` и не показать секрет. Маскируются все секреты, которые когда-либо
+были переданы в `Config` (в том числе устаревший токен), плюс текущие значения из
+окружения — см. `register_secret`.
 
 Повторы: `retries` — число повторных попыток при СЕТЕВОМ сбое, и только для
 read-only методов (`GET`, `HEAD`). Ответы 4xx/5xx никогда не повторяются:
@@ -73,6 +80,30 @@ def _clean(value):
     return (os.environ.get(value) or "").strip()
 
 
+# Реестр секретов, которые когда-либо попали в транспорт. Токен переживает
+# обновление SBERAPI_ACCESS_TOKEN в уже собранных Config (и в Config другого
+# контура, заведённом в той же сессии), поэтому `mask` должен знать не только
+# текущее значение переменной окружения.
+_SECRETS = set()
+_MIN_SECRET_LEN = 6
+
+
+def register_secret(value):
+    """Записывает значение в реестр секретов, которые вырезает `mask`.
+
+    Идемпотентно, принимает str/bytes. Короткие значения (< 6 знаков) игнорируются
+    сознательно: иначе маска начала бы съедать обычные подстроки в выводах скиллов.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if len(value) >= _MIN_SECRET_LEN:
+        _SECRETS.add(value)
+    return value
+
+
 class Config(object):
     """Транспортные настройки, собранные из окружения. Токен не попадает в repr."""
 
@@ -86,6 +117,10 @@ class Config(object):
         self.pfx_password = pfx_password
         self.env = env
         self.api_base_files = api_base_files
+        # Секреты этого транспорта записываются в реестр сразу: тело ошибки может
+        # эхом вернуть любой из них, в том числе после ротации токена в окружении.
+        register_secret(self.token)
+        register_secret(self.pfx_password)
 
     @property
     def cert_mode(self):
@@ -165,15 +200,19 @@ _AUTH_LABEL_RE = re.compile(r"(?i)access[\s_-]?token|authorization|bearer|x-auth
 
 
 def _secret_values():
-    """Значения секретов из окружения, которые нельзя показывать даже по частям."""
-    values = []
-    token = _clean("SBERAPI_ACCESS_TOKEN")
-    if token and len(token) >= 6:
-        values.append(token)
-    password = _clean("SBERAPI_PFX_PASSWORD")
-    if password and len(password) >= 6:
-        values.append(password)
-    return values
+    """Значения секретов, которые нельзя показывать даже по частям.
+
+    Объединение реестра (`register_secret`, то есть все когда-либо собранные `Config`)
+    и текущих переменных окружения — на случай, токен сменили, а `Config` ещё не
+    пересобрали, или наоборот. Длинные значения подставляются первыми, чтобы короткое
+    не оставило «хвост» от длинного.
+    """
+    values = set(_SECRETS)
+    for name in ("SBERAPI_ACCESS_TOKEN", "SBERAPI_PFX_PASSWORD"):
+        value = _clean(name)
+        if len(value) >= _MIN_SECRET_LEN:
+            values.add(value)
+    return sorted(values, key=len, reverse=True)
 
 
 def _mask_string(text):
@@ -265,6 +304,11 @@ def materialize_pem(pfx_path, password, prefix="sberapi-"):
     (`-passin env:...`), а не аргументом командной строки — в списке процессов он
     не светится. Вызвавшая сторона ОБЯЗАНА удалить файл (см. `open_client_pem`).
     Без `openssl` — ConfigError с подсказкой про готовый PEM.
+
+    Временный файл удаляется при ЛЮБОМ неудачном выходе из функции, включая
+    исключения, которые здесь не разбираются (`KeyboardInterrupt`, `MemoryError`,
+    ошибка в самом коде): расшифрованный ключ не остаётся на диске. Права 600
+    возвращаются только на успешном выходе — при неудаче файл уже удалён.
     """
     if shutil.which("openssl") is None:
         raise ConfigError(
@@ -283,24 +327,27 @@ def materialize_pem(pfx_path, password, prefix="sberapi-"):
         "-clcerts", "-nodes",
         "-out", pem_path,
     ]
+    delivered = False
     try:
         try:
             result = subprocess.run(command, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.PIPE, env=child_env)
         except OSError as error:
-            _remove(pem_path)
             raise ConfigError("не удалось запустить openssl для %s: %s"
                               % (pfx_path, mask(error)))
         if result.returncode != 0:
             detail = (result.stderr or b"").decode("utf-8", "replace").strip()
-            _remove(pem_path)
             raise ConfigError("не удалось открыть контейнер %s: %s"
                               % (pfx_path,
                                  mask(detail) or "openssl вернул %s" % result.returncode))
+        delivered = True
     finally:
-        # openssl перезаписывает файл с правами по умолчанию — 600 возвращаем после
-        # раскрытия (на Windows POSIX-биты условны, падать на них не будем).
-        _restrict(pem_path)
+        if delivered:
+            # openssl перезаписывает файл с правами по умолчанию — 600 возвращаем после
+            # раскрытия (на Windows POSIX-биты условны, падать на них не будем).
+            _restrict(pem_path)
+        else:
+            _remove(pem_path)
     return pem_path
 
 
@@ -448,6 +495,21 @@ def _retry_sleep(attempt):
     time.sleep(min(2 ** (attempt - 1), 4))
 
 
+def _mask_error_body(raw):
+    """Маскирует тело ошибки на границе транспорта, сохраняя контракт `bytes`.
+
+    `mask` работает и со str, и с bytes, но отдаёт str; наружу `request` обязан
+    вернуть исходный тип, иначе копии в доменных скиллах перестанут разбирать JSON
+    (`json.loads` на str работает, но тесты и код скиллов опираются на bytes).
+    Невалидный UTF-8 (например бинарный ответ 5xx) проходит через `errors="replace"`.
+    """
+    if raw is None or raw == b"" or raw == "":
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        return _mask_string(bytes(raw).decode("utf-8", "replace")).encode("utf-8", "replace")
+    return mask(raw)
+
+
 def request(method, path, *, query=None, json_body=None, headers=None, base=None,
             timeout=DEFAULT_TIMEOUT, retries=1, opener=None, config=None, body=None):
     """Один вызов к Sber API. Возвращает (status:int, headers:dict, body:bytes).
@@ -467,8 +529,11 @@ def request(method, path, *, query=None, json_body=None, headers=None, base=None
         opener         — инъекция транспорта (тесты). В проде — None, работает urllib+mTLS.
         config         — готовый `Config`; по умолчанию читается окружение.
 
-    Ответ 4xx/5xx возвращается как есть, повторам не подлежит. Сетевой сбой после
-    исчерпания повторов — `TransportError` с замашенным текстом.
+    Ответ 4xx/5xx возвращается как есть, повторам не подлежит; его тело предварительно
+    проходит `mask` — банк печатает токен в тексте 401, так что `print(status, body)`
+    в доменном скилле безопасен. Тело успешного ответа не меняется: скилл обязан
+    показать данные пользователя полностью. Сетевой сбой после исчерпания повторов —
+    `TransportError` с замашенным текстом.
     """
     if config is None and opener is None:
         config = get_env_config()
@@ -496,7 +561,10 @@ def request(method, path, *, query=None, json_body=None, headers=None, base=None
                 continue
             raise TransportError("нет ответа от Sber API (%s %s): %s"
                                  % (method.upper(), url, mask(_text(error))))
-        return int(status), response_headers, response_body
+        status = int(status)
+        if status >= 400:
+            response_body = _mask_error_body(response_body)
+        return status, response_headers, response_body
     raise TransportError("нет ответа от Sber API (%s %s): %s"
                          % (method.upper(), url, mask(_text(last_error))))
 

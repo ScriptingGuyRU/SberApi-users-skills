@@ -307,6 +307,63 @@ class MaskTests(unittest.TestCase):
             out = sber_http.mask(("тело " + TOKEN).encode("utf-8"))
         self.assertNotIn(TOKEN, out if isinstance(out, str) else out.decode("utf-8", "replace"))
 
+    def test_stale_config_token_is_masked_without_heuristic_help(self):
+        """Реестр секретов: токен переживает ротацию env и не обязан похожеть на Bearer/UUID."""
+        stale = "zK9qW2mT7xLd4nBvR8cYh3"
+        fresh = "aQ7tN4xVbR2mKpLs9YcD6e"
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": stale}, clear=True):
+            cfg = sber_http.Config(base_url="https://x", token=stale, ca_bundle="chain.pem")
+            self.assertEqual(stale, cfg.token)
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": fresh}, clear=True):
+            out = sber_http.mask("повторите запрос, токен подставлен: " + stale)
+        self.assertNotIn(stale, out)
+        self.assertIn("***", out)
+
+    def test_uuid_token_of_earlier_config_is_masked_after_rotation(self):
+        """Config собран до обновления SBERAPI_ACCESS_TOKEN — старый токен не утечёт."""
+        stale = "1111aaaa-2222-3333-4444-555566667777-1"
+        fresh = "9999bbbb-8888-7777-6666-555544443333-3"
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": stale}, clear=True):
+            make_config(token=stale)
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": fresh}, clear=True):
+            notice = sber_http.parse_notice(json.dumps(
+                {"cause": "UNAUTHORIZED", "message": "токен не найден: " + stale},
+                ensure_ascii=False).encode("utf-8"))
+        self.assertNotIn(stale, json.dumps(notice, ensure_ascii=False))
+        self.assertIn("***", notice["message"])
+
+    def test_two_contours_in_one_session_are_masked(self):
+        """sandbox и prod в одной сессии: токен второго контура тоже под маской."""
+        sandbox_token = "aaaa1111-bbbb-cccc-dddd-eeeeffff0000-1"
+        prod_token = "bbbb9999-8888-7777-6666-555544443333-2"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            make_config(token=sandbox_token)
+            make_config(env="prod", token=prod_token)
+            out = sber_http.mask("echo body: " + sandbox_token + " / " + prod_token)
+        self.assertNotIn(sandbox_token, out)
+        self.assertNotIn(prod_token, out)
+
+    def test_config_registers_pfx_password(self):
+        password = "pfx-4417-secret"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            make_config(pfx_path="client.p12", pfx_password=password)
+            out = sber_http.mask("openssl: MAC verify failed with password " + password)
+        self.assertNotIn(password, out)
+
+    def test_register_secret_ignores_short_and_non_text_values(self):
+        sber_http.register_secret("abc12")          # короткое: изувечило бы любой вывод
+        sber_http.register_secret(None)
+        sber_http.register_secret(42)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn("abc12", sber_http._secret_values())
+
+    def test_register_secret_accepts_bytes(self):
+        secret = b"bX8nQ2wLp6rT4yKvZc"
+        sber_http.register_secret(secret)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIn(secret.decode("utf-8"), sber_http._secret_values())
+            self.assertNotIn(secret.decode("utf-8"), sber_http.mask("тело bX8nQ2wLp6rT4yKvZc"))
+
 
 class ParseNoticeTests(unittest.TestCase):
 
@@ -477,6 +534,58 @@ class RequestTests(unittest.TestCase):
             notice = sber_http.parse_notice(body)
         self.assertEqual("ACTION_ACCESS_EXCEPTION", notice["cause"])
 
+    def test_401_body_is_masked_before_return(self):
+        """Доменный скилл печатает тело 4xx как есть — токен наружу не уходит."""
+        body = json.dumps({"cause": "UNAUTHORIZED",
+                           "message": "accessToken not found by value =%s" % TOKEN},
+                          ensure_ascii=False).encode("utf-8")
+        opener = FakeOpener([("401", {"Content-Type": ["application/json"]}, body)])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            status, _, out = sber_http.request("GET", "/fintech/api/v1/payments/1/state",
+                                               opener=opener, config=make_config())
+        self.assertEqual(401, status)
+        self.assertIsInstance(out, bytes)               # контракт bytes сохранён
+        text = out.decode("utf-8")
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("***", text)
+        self.assertIn("UNAUTHORIZED", text)             # разбор ошибки не потерян
+        self.assertEqual("UNAUTHORIZED", sber_http.parse_notice(out)["cause"])
+
+    def test_error_body_masks_token_of_stale_config(self):
+        """Эхо старого токена (env уже подменён) тоже вырезается на границе."""
+        stale = "c3d4e5f6-1234-5678-9abc-def012345678-4"
+        cfg = make_config(token=stale)
+        opener = FakeOpener([("401", {}, ("bad token " + stale).encode("utf-8"))])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            status, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=cfg)
+        self.assertEqual(401, status)
+        self.assertNotIn(stale, out.decode("utf-8"))
+        self.assertIn("***", out.decode("utf-8"))
+
+    def test_error_body_keeps_invalid_utf8_as_bytes(self):
+        opener = FakeOpener([("502", {}, b"\x1f\x8b\x08\x00\x00 gateway")])
+        status, _, out = sber_http.request("GET", "/v1/statement/download/1",
+                                           opener=opener, config=make_config())
+        self.assertEqual(502, status)
+        self.assertIsInstance(out, bytes)
+        self.assertIn(b"gateway", out)
+
+    def test_error_body_str_input_stays_str(self):
+        opener = FakeOpener([("400", {}, "некорректный запрос")])
+        status, _, out = sber_http.request("POST", "/v1/payments", json_body={"a": 1},
+                                           opener=opener, config=make_config())
+        self.assertEqual(400, status)
+        self.assertIsInstance(out, str)
+        self.assertEqual("некорректный запрос", out)
+
+    def test_success_body_is_not_rewritten(self):
+        payload = b'{"state":"DONE","fileId":"6f5186a3-11aa-44bb-99cc-00ff11ee22dd"}'
+        opener = FakeOpener([("200", {"Content-Type": ["application/json"]}, payload)])
+        status, _, out = sber_http.request("GET", "/fintech/api/v1/files/tasks-for-download/1",
+                                           opener=opener, config=make_config())
+        self.assertEqual(200, status)
+        self.assertEqual(payload, out)                  # данные пользователя целиком
+
 
 class MaterializePemTests(unittest.TestCase):
 
@@ -495,6 +604,62 @@ class MaterializePemTests(unittest.TestCase):
         created = run.call_args[0][0][-1]
         self.assertFalse(os.path.exists(created))
         self.assertIn("MAC verify bad", str(ctx.exception))
+
+    def test_unhandled_exception_inside_leaves_no_plain_key(self):
+        """BaseException внутри (Ctrl+C, ошибка в коде) — временного PEM с ключом не остаётся."""
+        created = []
+
+        def fake_run(cmd, *a, **kw):
+            out = cmd[cmd.index("-out") + 1]
+            with open(out, "w", encoding="utf-8") as handle:
+                handle.write(PEM_TEXT)
+            created.append(out)
+            raise KeyboardInterrupt("прервано после раскрытия ключа")
+
+        with mock.patch.object(sber_http.shutil, "which", return_value="C:/openssl"):
+            with mock.patch.object(sber_http.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(KeyboardInterrupt):
+                    sber_http.materialize_pem("client.p12", "secret")
+        self.assertEqual(1, len(created))
+        self.assertFalse(os.path.exists(created[0]))
+
+    def test_non_oserror_inside_leaves_no_plain_key(self):
+        """Не-OSError от openssl (импортозависимый баг, MemoryError) — тот же путь."""
+        created = []
+
+        def fake_run(cmd, *a, **kw):
+            out = cmd[cmd.index("-out") + 1]
+            with open(out, "w", encoding="utf-8") as handle:
+                handle.write(PEM_TEXT)
+            created.append(out)
+            raise MemoryError("не хватило памяти")
+
+        with mock.patch.object(sber_http.shutil, "which", return_value="C:/openssl"):
+            with mock.patch.object(sber_http.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(MemoryError):
+                    sber_http.materialize_pem("client.p12", "secret")
+        self.assertEqual(1, len(created))
+        self.assertFalse(os.path.exists(created[0]))
+
+    def test_open_client_pem_propagates_and_cleans_up(self):
+        """Через open_client_pem (как это делает request) временный файл тоже не остаётся."""
+        created = []
+
+        def fake_run(cmd, *a, **kw):
+            out = cmd[cmd.index("-out") + 1]
+            with open(out, "w", encoding="utf-8") as handle:
+                handle.write(PEM_TEXT)
+            created.append(out)
+            raise KeyboardInterrupt("прервано")
+
+        with _Files() as f:
+            cfg = make_config(pfx_path=f.pfx, pfx_password="secret", pem_path=None)
+            with mock.patch.object(sber_http.shutil, "which", return_value="C:/openssl"):
+                with mock.patch.object(sber_http.subprocess, "run", side_effect=fake_run):
+                    with self.assertRaises(KeyboardInterrupt):
+                        sber_http.open_client_pem(cfg)
+        self.assertEqual(1, len(created))
+        self.assertFalse(os.path.exists(created[0]))
 
     def test_temp_pem_is_private_and_removed_after_context(self):
         writes = []
@@ -567,7 +732,8 @@ class ApiSurfaceTests(unittest.TestCase):
 
     def test_public_names(self):
         for name in ("Config", "ConfigError", "TransportError", "get_env_config",
-                     "request", "mask", "parse_notice", "materialize_pem"):
+                     "request", "mask", "register_secret", "parse_notice",
+                     "materialize_pem"):
             self.assertTrue(hasattr(sber_http, name), name)
 
     def test_request_signature(self):
