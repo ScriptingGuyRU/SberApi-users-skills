@@ -141,13 +141,16 @@ curl -sS --cert-type P12 --cert "$SBERAPI_PFX_PATH:$SBERAPI_PFX_PASSWORD" \
   "$SBERAPI_BASE_URL/fintech/api/v1/sberrating/traffic-lights"
 
 # 2. ссылка на PDF-отчёт (scope SBERRATING_REPORT_LINK) -> поле externalLink
+#    «…» = те же флаги сертификата, что в шаге 1: --cert-type P12
+#    --cert "$SBERAPI_PFX_PATH:$SBERAPI_PFX_PASSWORD" --cacert "$SBERAPI_CA_BUNDLE"
 curl -sS … -X POST -H "Authorization: Bearer $SBERAPI_ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"inn":"7707083893","kpp":"770801001"}' \
   "$SBERAPI_BASE_URL/fintech/api/v1/sberrating/report/link"
 
 # 3. сам файл (scope SBERRATING_REPORT_FILE): {random} и {fileId} — два последних
-# сегмента пути из externalLink (query и #хвост отбросить, проценты раскодировать)
+# сегмента пути из externalLink (query и #хвост отбросить, проценты раскодировать);
+# флаги сертификата — как в шаге 1
 curl -sS … -o otchet-7707083893.pdf \
   "$SBERAPI_BASE_URL/fintech/api/v1/sberbusinessapi/sberrating/files/download-file/<random>/<fileId>"
 # SBERAPI_BASE_URL: https://fintech-test.sberbank.ru:9443 (sandbox)
