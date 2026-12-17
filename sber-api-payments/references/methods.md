@@ -194,8 +194,9 @@ Sandbox-фикстуры статуса (ответ зависит от пере
 - Идентификатор операции (`id`) живёт в выписке — это домен `sber-api-statement`
   (`statement.get_rur_transactions` → `id` исполненного платежа). Здесь карточка
   продублирована для самодостаточности; готового импорта из соседнего скилла нет —
-  в цепочке «покажи платёжку» используем `transactionId`/`number` из ответа
-  `GET /fintech/api/v1/payments/{externalId}` и id операции из выписки по дате платежа.
+  в цепочке «покажи платёжку» из ответа `GET /fintech/api/v1/payments/{externalId}`
+  берём `number` (и `date`) для `operationDate`, а `id` операции — только из выписки
+  по дате платежа; поля `transactionId` в ответе get-payment нет (не выдумывать).
 
 ## Ошибки домена (все REST-карточки)
 - Notice/WorkflowFault: `cause`, `message`, `referenceId` (+ `checks[]`,

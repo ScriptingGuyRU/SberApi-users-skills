@@ -9,13 +9,17 @@ Python 3.8+, только стандартная библиотека. Один 
                                                 (scope PAY_DOC_RU)
 
 Скрипт разворачивает `qrCodeImageBase64` (PNG) в файл `out_dir/qr-<operationId>.png`
-и возвращает {operationId, qr_png_path, time_to_live_left}. QR живёт
+(имя sanitizer-ится: `operationId` приходит из ответа банка и не считается
+безопасным) и возвращает {operationId, qr_png_path, time_to_live_left}. QR живёт
 `timeToLiveLeft` секунд — картинку показываем сразу, TTL называем вслух.
 Подтвердить платёж по QR может только пользователь с типом подписи
 «Единственная подпись» (иначе банк отвечает 400/403 — текст читаем дословно).
 
 Транспорт — контракт `sber_http` (токен только из переменных окружения SBERAPI_*,
-никогда не в аргументах). Любой текст `ChainError` проходит `sber_http.mask`.
+никогда не в аргументах). Каждую часть текста `ChainError` прогоняем через
+`sber_http.mask` отдельно и не применяем публичный `mask` к склейке: эвристика
+«любой UUID на строке со словом accessToken/authorization/bearer» на склеенной
+строке затёрла бы `referenceId`, который просит поддержка.
 Метод пишущий (создаёт операцию подтверждения), поэтому повторов нет даже при
 сетевом сбое: обрыв = unknown-result, сверяем по `externalId` через get_state.
 
@@ -31,6 +35,7 @@ CLI (из папки скилла, переменные SBERAPI_* уже нас�
 import base64
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -48,9 +53,34 @@ from sber_http import (  # noqa: E402
 QR_CONFIRM_PATH = "/fintech/api/v1/payments/qr-confirm"
 MAX_DOC_IDS = 5  # docs: по одному QR подтверждается не более 5 платёжных поручений
 
+# Имя файла из серверного operationId: только безопасные символы. `operationId` —
+# данные из ответа банка, их нельзя подставлять в путь как есть ("../../../../evil"
+# или "/etc/passwd" уносят файл из out_dir).
+_UNSAFE_NAME_RE = re.compile(r"[^0-9A-Za-z_.-]")
+NAME_MAX = 36
+NAME_FALLBACK = "doc"
+
+
+def _safe_name(value):
+    """Санитизирует серверный id в имя файла: без разделителей, без «..», не длинно."""
+    text = _UNSAFE_NAME_RE.sub("_", str(value))[:NAME_MAX]
+    text = text.strip("._-")  # "..", "...x" -> "" / "x"; не даёт скрытых каталогов
+    return text or NAME_FALLBACK
+
 
 class ChainError(Exception):
-    """QR не получен. Текст уже замашен — печатать можно."""
+    """QR не получен. Каждая часть текста уже замашена — печатать можно как есть."""
+
+
+def _masked_join(parts):
+    """Собирает текст ошибки из частей, замасенных по отдельности.
+
+    Публичный `mask` на склейке не применяется намеренно: строка становится
+    однострочной, слово `accessToken` из текста банка попадает на неё вместе с
+    `referenceId`, и эвристика «UUID на строке с меткой секрета» затирает
+    referenceId — именно его спрашивает поддержка (references/methods.md).
+    """
+    return "; ".join(mask(part) for part in parts)
 
 
 def _json_body(body):
@@ -65,7 +95,7 @@ def _json_body(body):
 
 
 def _error(status, body):
-    """ChainError по ответу банка: cause/message/referenceId дословно, но через mask."""
+    """ChainError по ответу банка: cause/message/referenceId дословно, каждая часть через mask."""
     notice = parse_notice(body if isinstance(body, (bytes, str)) else b"")
     parts = ["qr-confirm: банк ответил %s" % status]
     if notice.get("cause"):
@@ -82,7 +112,7 @@ def _error(status, body):
         parts.append("подтверждение по QR доступно только пользователям с типом "
                      "подписи «Единственная подпись»; статус документа тоже "
                      "должен позволять подтверждение")
-    raise ChainError(mask("; ".join(parts)))
+    raise ChainError(_masked_join(parts))
 
 
 def _default_transport():
@@ -130,8 +160,13 @@ def qr_confirm(external_ids, out_dir="out", *, transport=None) -> dict:
                          % type(data).__name__)
 
     if not data.get("qrCodeLink"):
-        raise ChainError("qr-confirm: банк вернул 200 без qrCodeLink — артефакта "
-                         "нет; повторите запрос (это читающая часть, QR ещё не выпущен)")
+        raise ChainError(
+            "qr-confirm: банк вернул 200 без qrCodeLink — артефакта нет, но это "
+            "не читающий ответ: операция подтверждения уже создана (creationDateTime). "
+            "Сверь rur_payment.get_state(externalId) или "
+            "GET /fintech/api/v1/payments/{externalId}; повтор qr-confirm только "
+            "после сверки и не вслепую — второй вызов создаёт вторую операцию "
+            "подтверждения")
     image = data.get("qrCodeImageBase64")
     if not image:
         raise ChainError("qr-confirm: в ответе нет qrCodeImageBase64 — картинку QR "
@@ -146,11 +181,19 @@ def qr_confirm(external_ids, out_dir="out", *, transport=None) -> dict:
         raise ChainError("qr-confirm: qrCodeImageBase64 распался в пустой файл")
 
     operation_id = data.get("operationId")
-    name = "qr-%s.png" % (operation_id or ids[0])
+    name = "qr-%s.png" % _safe_name(operation_id or ids[0])
     directory = Path(out_dir)
     if str(directory):
         directory.mkdir(parents=True, exist_ok=True)
     target = directory / name
+    # Страховка от обхода каталога (симлинки, экзотические значения id): пишем
+    # строго внутри out_dir, иначе — человек сохранит QR вручную из qrCodeLink.
+    base = os.path.realpath(str(directory))
+    resolved = os.path.realpath(str(target))
+    if os.path.dirname(resolved) != base:
+        raise ChainError("qr-confirm: имя %s выходит за пределы каталога %s — файл не "
+                         "создан; сохрани QR из qrCodeLink вручную (operationId=%s)"
+                         % (name, base, _safe_name(operation_id)))
     with open(str(target), "wb") as handle:
         handle.write(png)
 
@@ -180,7 +223,13 @@ def main(argv=None):
     except ConfigError as error:
         sys.stderr.write("Транспорт не настроен: %s\n" % mask(str(error)))
         return 2
-    except (ChainError, TransportError) as error:
+    except ChainError as error:
+        # Текст уже замашен по частям (`_masked_join`); повторно гонять его через
+        # публичный `mask` нельзя — referenceId в одной строке со словом accessToken
+        # будет затёрт.
+        sys.stderr.write("QR не получен: %s\n" % error)
+        return 1
+    except TransportError as error:
         sys.stderr.write("QR не получен: %s\n" % mask(str(error)))
         return 1
 

@@ -16,6 +16,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -23,12 +24,16 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import qr_confirm as qr_module  # noqa: E402  (мок транспорта для CLI)
 import sber_http  # noqa: E402  (импорт после настройки sys.path; проверка маски)
 from qr_confirm import ChainError, qr_confirm  # noqa: E402
 from make_external_id import main as make_id_main  # noqa: E402
 from make_external_id import make_external_id  # noqa: E402
 
 TOKEN = "3513f959-bbd5-490a-9f9f-67fb7380fae5-2"
+# Валидный UUID: на строке со словом accessToken эвристика `mask` вырезает ровно
+# такие значения, поэтому referenceId обязан пережить склейку текста ошибки.
+REFERENCE_ID = "95fc1390-bb33-4f34-b16e-9274c46443e7"
 QR_PATH = "/fintech/api/v1/payments/qr-confirm"
 OPERATION_ID = "87ec1389-aa22-4f23-a15d-8273b35332d6"
 DOC_IDS = [
@@ -192,6 +197,115 @@ class TestNoticeErrors(_Base):
             self.run_qr(transport)
         self.assertIn("Единственная подпись", str(caught.exception))  # перевод на человеческий
         self.assertIn("OneTimePassword", str(caught.exception))  # текст банка — дословно
+
+
+class TestUnknownResultGuidance(_Base):
+    """qr-confirm — пишущий метод: unknown-result не имеет права звать к слепому повтору."""
+
+    def test_200_without_link_points_to_reconciliation_not_retry(self):
+        transport = Transport([(QR_PATH, lambda _n: (200, {}, qr_body(qrCodeLink=None)))])
+        with self.assertRaises(ChainError) as caught:
+            self.run_qr(transport)
+        message = str(caught.exception)
+        self.assertIn("qrCodeLink", message)
+        self.assertIn("get_state", message)  # сверка через MCP
+        self.assertIn("/fintech/api/v1/payments/", message)  # и через GET по externalId
+        self.assertNotIn("это читающая часть", message)
+        self.assertNotIn("повторите запрос", message.lower())
+        self.assertNotIn("повтори запрос", message.lower())
+
+
+class TestReferenceIdSurvivesMasking(_Base):
+    """Регрессия F3: `mask` на склейке сжигал referenceId (UUID) из-за слова accessToken в соседней части."""
+
+    notice = {
+        "cause": "ACTION_ACCESS_EXCEPTION",
+        "message": "У вас недостаточно прав для совершения операции. "
+                   "accessToken not found by value =%s" % TOKEN,
+        "referenceId": REFERENCE_ID,  # валидный UUID — ровно мишень эвристики
+    }
+
+    def _transport(self):
+        return Transport([
+            (QR_PATH, lambda _n: (403, {}, json.dumps(self.notice, ensure_ascii=False).encode("utf-8"))),
+        ])
+
+    def test_uuid_reference_id_survives_chain_error_text(self):
+        os.environ["SBERAPI_ACCESS_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "SBERAPI_ACCESS_TOKEN", None)
+        with self.assertRaises(ChainError) as caught:
+            self.run_qr(self._transport())
+        message = str(caught.exception)
+        self.assertIn(REFERENCE_ID, message)  # его просит поддержка — обязан дожить
+        self.assertNotIn(TOKEN, message)
+        self.assertIn("ACTION_ACCESS_EXCEPTION", message)
+        self.assertIn("referenceId", message)
+
+    def test_cli_stderr_keeps_uuid_reference_id(self):
+        os.environ["SBERAPI_ACCESS_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "SBERAPI_ACCESS_TOKEN", None)
+        transport = self._transport()
+        original = qr_module._default_transport
+        qr_module._default_transport = lambda: transport
+        self.addCleanup(setattr, qr_module, "_default_transport", original)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = qr_module.main([DOC_IDS[0]])
+        text = err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn(REFERENCE_ID, text)  # печать не должна портить замазанный текст
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("PAY_DOC_RU", text)
+
+
+class TestSafeOutputFileNames(_Base):
+    """Регрессия F4: имя PNG строится из серверного operationId — только санитизированный фрагмент."""
+
+    def _run(self, operation_id):
+        transport = Transport([(QR_PATH, lambda _n: (200, {}, qr_body(operationId=operation_id)))])
+        out = os.path.join(self.dir, "out")
+        result = qr_confirm(DOC_IDS, out_dir=out, transport=transport)
+        return out, result
+
+    def _assert_contained(self, out, result):
+        png = str(result["qr_png_path"])
+        name = os.path.basename(png)
+        self.assertEqual(name, os.path.basename(png))
+        self.assertFalse(os.path.isabs(name), name)
+        self.assertIsNone(re.search(r"[/\\]", name), name)
+        self.assertNotIn("..", name, name)
+        self.assertTrue(name.startswith("qr-") and name.endswith(".png"), name)
+        self.assertLessEqual(len(name), 64)
+        self.assertEqual(os.path.dirname(os.path.realpath(png)), os.path.realpath(out))
+        self.assertTrue(os.path.isfile(png), png)
+        with open(png, "rb") as handle:
+            self.assertEqual(handle.read(), PNG_BYTES)
+        self.assertEqual(len(os.listdir(out)), 1)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["out"])
+
+    def test_parent_traversal_operation_id_stays_inside_out_dir(self):
+        self._assert_contained(*self._run("../../../../evil"))
+
+    def test_backslash_traversal_operation_id_stays_inside_out_dir(self):
+        self._assert_contained(*self._run("..\\..\\..\\evil"))
+
+    def test_absolute_posix_operation_id_stays_inside_out_dir(self):
+        self._assert_contained(*self._run("/etc/passwd"))
+
+    def test_absolute_windows_operation_id_stays_inside_out_dir(self):
+        self._assert_contained(*self._run("C:\\Windows\\Temp\\evil"))
+
+    def test_weird_characters_are_replaced_not_rejected(self):
+        out, result = self._run('qr id;rm -rf`x`|&<>"')
+        self._assert_contained(out, result)
+
+    def test_long_operation_id_is_trimmed(self):
+        out, result = self._run("a" * 300)
+        self._assert_contained(out, result)
+
+    def test_empty_operation_id_falls_back_to_doc_id(self):
+        out, result = self._run("")
+        self._assert_contained(out, result)
 
 
 class TestContract(_Base):
