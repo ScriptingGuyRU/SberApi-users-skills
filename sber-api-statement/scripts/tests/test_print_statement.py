@@ -11,6 +11,8 @@
     python -m unittest discover -s sber-api-statement/scripts/tests -v
 """
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -20,9 +22,11 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sber_http  # noqa: E402  (импорт после настройки sys.path)
+import print_statement as print_module  # noqa: E402
 from print_statement import ChainError, print_statement  # noqa: E402
 
 TOKEN = "3513f959-bbd5-490a-9f9f-67fb7380fae5-2"
+REFERENCE_ID = "22a6dd81-103a-4d3a-8e9b-0ba4b527f5f6"  # валидный hex UUID — мишень эвристики
 TASK_ID = 112346493269132
 APIFILES = "https://apifiles-test.sberbank.ru:9444"
 PRINT_PATH = "/fintech/api/v1/statement/print"
@@ -274,6 +278,49 @@ class TestExportMode(_Base):
         with self.assertRaises(ChainError):
             self.run_chain(transport, files_format="EXCEL")  # печатный, не экспортный
         self.assertEqual(transport.calls, [])
+
+
+class TestReferenceIdSurvivesMasking(_Base):
+    """Регрессия 3F: `mask` на склейке сжигал referenceId (UUID) из-за слова accessToken в соседней части."""
+
+    notice = {
+        "cause": "UNAUTHORIZED",
+        "message": "accessToken not found by value =%s" % TOKEN,
+        "referenceId": REFERENCE_ID,
+    }
+
+    def _notice_transport(self):
+        return Transport([
+            (PRINT_PATH, lambda _n: (401, {}, json.dumps(self.notice, ensure_ascii=False).encode("utf-8"))),
+        ])
+
+    def test_401_uuid_reference_id_survives_chain_error_text(self):
+        os.environ["SBERAPI_ACCESS_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "SBERAPI_ACCESS_TOKEN", None)
+        with self.assertRaises(ChainError) as caught:
+            self.run_chain(self._notice_transport())
+        message = str(caught.exception)
+        self.assertIn(REFERENCE_ID, message)  # его просит поддержка — обязан дожить
+        self.assertNotIn(TOKEN, message)
+        self.assertIn("UNAUTHORIZED", message)
+        self.assertIn("referenceId", message)
+
+    def test_cli_stderr_keeps_uuid_reference_id(self):
+        # кто пере-маскирует готовую строку ChainError на границе вывода, снова сожрёт referenceId
+        os.environ["SBERAPI_ACCESS_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "SBERAPI_ACCESS_TOKEN", None)
+        transport = self._notice_transport()
+        original = print_module._default_transport_and_base
+        print_module._default_transport_and_base = lambda: (transport, APIFILES)
+        self.addCleanup(setattr, print_module, "_default_transport_and_base", original)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = print_module.main(["40702810340399653236", "2026-12-16",
+                                      "--out-dir", self.dir])
+        text = err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn(REFERENCE_ID, text)  # печать не должна портить замазанный по частям текст
+        self.assertNotIn(TOKEN, text)
 
 
 if __name__ == "__main__":

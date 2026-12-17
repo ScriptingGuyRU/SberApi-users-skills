@@ -7,6 +7,8 @@ base), сеть и окружение не нужны. Проверяется: b
 """
 
 import base64
+import contextlib
+import io
 import json
 import os
 import sys
@@ -15,9 +17,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import decode_transaction_print as dtp_module  # noqa: E402
 from decode_transaction_print import ChainError, decode_transaction_print  # noqa: E402
 
 TOKEN = "3513f959-bbd5-490a-9f9f-67fb7380fae5-2"
+REFERENCE_ID = "22a6dd81-103a-4d3a-8e9b-0ba4b527f5f6"  # валидный hex UUID — мишень эвристики
 PRINT_PATH = "/fintech/api/v2/statement/transactionId/print"
 OPERATION_ID = "6540997758406"
 ACCOUNT = "40702810340399653236"
@@ -94,6 +98,49 @@ class TestDecode(unittest.TestCase):
         self.assertNotIn(TOKEN, message)
         self.assertIn("UNAUTHORIZED", message)
         self.assertEqual(len(transport.calls), 1)
+
+
+class TestReferenceIdSurvivesMasking(unittest.TestCase):
+    """Регрессия 3F: `mask` на склейке сжигал referenceId (UUID) из-за слова accessToken в соседней части."""
+
+    notice = {
+        "cause": "UNAUTHORIZED",
+        "message": "accessToken not found by value =%s" % TOKEN,
+        "referenceId": REFERENCE_ID,
+    }
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="sber-statement-test-")
+        os.environ["SBERAPI_ACCESS_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "SBERAPI_ACCESS_TOKEN", None)
+
+    def _transport(self):
+        return Transport([
+            (PRINT_PATH, lambda _n: (401, {}, json.dumps(self.notice, ensure_ascii=False).encode("utf-8"))),
+        ])
+
+    def test_401_uuid_reference_id_survives_chain_error_text(self):
+        with self.assertRaises(ChainError) as caught:
+            decode_transaction_print(OPERATION_ID, ACCOUNT, DATE, out_dir=self.dir,
+                                     transport=self._transport())
+        message = str(caught.exception)
+        self.assertIn(REFERENCE_ID, message)  # его просит поддержка — обязан дожить
+        self.assertNotIn(TOKEN, message)
+        self.assertIn("UNAUTHORIZED", message)
+
+    def test_cli_stderr_keeps_uuid_reference_id(self):
+        # кто пере-маскирует готовую строку ChainError, снова сожрёт referenceId
+        transport = self._transport()
+        original = dtp_module._default_transport
+        dtp_module._default_transport = lambda: transport
+        self.addCleanup(setattr, dtp_module, "_default_transport", original)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = dtp_module.main([OPERATION_ID, ACCOUNT, DATE, "--out-dir", self.dir])
+        text = err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn(REFERENCE_ID, text)  # печать не должна портить замазанный по частям текст
+        self.assertNotIn(TOKEN, text)
 
 
 if __name__ == "__main__":

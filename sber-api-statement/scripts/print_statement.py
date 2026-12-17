@@ -17,8 +17,9 @@ Python 3.8+, только стандартная библиотека. Цепо�
 
 Транспорт — контракт `sber_http` (токен только из переменных окружения, никогда
 не в аргументах). Для тестов подставляются транспорт и часы: `transport=`,
-`sleep=`, `clock=`. Любой текст поднимаемой `ChainError` проходит
-`sber_http.mask`: токен в сообщении не окажется, даже если банк вернул его эхом.
+`sleep=`, `clock=`. Текст поднимаемой `ChainError` собирается из частей, замашенных
+каждая по отдельности (`_masked_join`): токен в сообщении не окажется, а `referenceId`
+доживёт до вывода — повторный `mask` на готовой строке запрещён.
 
 CLI (из папки скилла, переменные SBERAPI_* уже настроены скиллом онбординга):
 
@@ -63,7 +64,20 @@ MIN_POLL_INTERVAL = 1.0  # лимит группы 5 TPS
 
 
 class ChainError(Exception):
-    """Цепочка не дошла до артефакта. Текст уже замашен — печатать можно."""
+    """Цепочка не дошла до артефакта. Каждая часть текста уже замашена — печатать можно как есть."""
+
+
+def _masked_join(parts):
+    """Собирает текст ошибки из частей, замаскированных по отдельности.
+
+    Публичный `mask` на склейке не применяется намеренно: строка становится
+    однострочной, слово `accessToken` из текста банка попадает на неё вместе с
+    `referenceId`, и эвристика «UUID на строке с меткой секрета» затирает
+    referenceId — именно его спрашивает поддержка (references/methods.md).
+    Тот же паттерн, что в sber-api-payments/scripts/qr_confirm.py; импорт из
+    соседнего скилла не делается — скиллы самодостаточны.
+    """
+    return ", ".join(mask(part) for part in parts)
 
 
 def _json_body(body):
@@ -87,7 +101,7 @@ def _error(step, status, body):
         parts.append("message=%s" % notice["message"])
     if notice.get("referenceId"):
         parts.append("referenceId=%s (его просит поддержка)" % notice["referenceId"])
-    raise ChainError(mask(", ".join(parts)))
+    raise ChainError(_masked_join(parts))
 
 
 def _default_transport_and_base():
@@ -303,7 +317,13 @@ def main(argv=None):
     except ConfigError as error:
         sys.stderr.write("Транспорт не настроен: %s\n" % mask(str(error)))
         return 2
-    except (ChainError, TransportError) as error:
+    except ChainError as error:
+        # Текст уже замашен по частям (`_masked_join`); повторно гонять его через
+        # публичный `mask` нельзя — referenceId в одной строке со словом accessToken
+        # будет затёрт.
+        sys.stderr.write("Выписка не получена: %s\n" % error)
+        return 1
+    except TransportError as error:
         sys.stderr.write("Выписка не получена: %s\n" % mask(str(error)))
         return 1
     kind = args.files_format or args.fmt

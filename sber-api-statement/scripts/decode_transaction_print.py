@@ -7,7 +7,8 @@
 (references/chains.md, fallback цепочки №1).
 
 Транспорт — контракт `sber_http` (токен только из переменных окружения); тесты
-инжектируют `transport=`. Тексты `ChainError` проходят `mask`.
+инжектируют `transport=`. Тексты `ChainError` собираются из частей, замашенных
+каждая по отдельности (`_masked_join`); повторный `mask` на готовой строке запрещён.
 
 CLI (из папки скилла):
 
@@ -41,7 +42,20 @@ FORMAT_EXT = {"PDF": ".pdf", "EXCEL": ".xls", "DOCX": ".docx", "RTF": ".rtf"}
 
 
 class ChainError(Exception):
-    """Форма операции не получена. Текст уже замашен — печатать можно."""
+    """Форма операции не получена. Каждая часть текста уже замашена — печатать можно как есть."""
+
+
+def _masked_join(parts):
+    """Собирает текст ошибки из частей, замаскированных по отдельности.
+
+    Публичный `mask` на склейке не применяется намеренно: строка становится
+    однострочной, слово `accessToken` из текста банка попадает на неё вместе с
+    `referenceId`, и эвристика «UUID на строке с меткой секрета» затирает
+    referenceId — именно его спрашивает поддержка (references/methods.md).
+    Тот же паттерн, что в sber-api-payments/scripts/qr_confirm.py; импорт из
+    соседнего скилла не делается — скиллы самодостаточны.
+    """
+    return ", ".join(mask(part) for part in parts)
 
 
 def _default_transport():
@@ -75,7 +89,7 @@ def decode_transaction_print(operation_id, account_number, operation_date,
         for key in ("cause", "message", "referenceId"):
             if notice.get(key):
                 parts.append("%s=%s" % (key, notice[key]))
-        raise ChainError(mask(", ".join(parts)))
+        raise ChainError(_masked_join(parts))
 
     try:
         data = json.loads(bytes(body).decode("utf-8", "replace")
@@ -123,7 +137,13 @@ def main(argv=None):
     except ConfigError as error:
         sys.stderr.write("Транспорт не настроен: %s\n" % mask(str(error)))
         return 2
-    except (ChainError, TransportError) as error:
+    except ChainError as error:
+        # Текст уже замашен по частям (`_masked_join`); повторно гонять его через
+        # публичный `mask` нельзя — referenceId в одной строке со словом accessToken
+        # будет затёрт.
+        sys.stderr.write("Форма операции не получена: %s\n" % error)
+        return 1
+    except TransportError as error:
         sys.stderr.write("Форма операции не получена: %s\n" % mask(str(error)))
         return 1
     print("Файл сохранён: %s (формат %s)" % (path, args.fmt))
