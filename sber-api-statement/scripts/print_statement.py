@@ -7,7 +7,8 @@ Python 3.8+, только стандартная библиотека. Цепо�
         -> int64 taskId                                   (scope GET_STATEMENT_ACCOUNT)
     GET /fintech/api/v1/files/tasks-for-download/{taskId} -> {id, filename, state, url}
         поллинг PROCESSING -> EXECUTED, шаг >= 1 с         (scope FILES)
-    GET {api_base_files}/MultiaccountStatements/v1/statement/download/{taskId}
+    GET {api_base_files}/MultiaccountStatements/v1/statement/download/{fileId}
+        fileId = id задачи из ответа поллинга (фолбэк — taskId шага 1)
         -> octet-stream, файл сохраняется в out_dir
 
 Экспорт-режим (`files_format="1C"|"MT940"|"camt053"`): первый шаг заменяется на
@@ -143,23 +144,28 @@ def _poll_task(transport, task_id, interval, timeout_total, sleep, clock):
 
 
 def _download(transport, task_id, task, api_base_files, out_dir, fmt):
-    """Скачать файл задачи: сначала endpoint apifiles, затем url из ответа."""
+    """Скачать файл задачи: сначала endpoint apifiles, затем url из ответа.
+
+    fileId = `id` задачи из ответа поллинга (references: chains.md, methods.md);
+    taskId шага 1 — только фолбэк, если банк не вернул `id`.
+    """
     attempts = []
+    file_id = task.get("id") or task_id
     if api_base_files:
-        path = DOWNLOAD_PATH.format(fileId=task_id)
+        path = DOWNLOAD_PATH.format(fileId=file_id)
         try:
             status, _headers, body = transport("GET", path, base=api_base_files)
         except TransportError as error:
             attempts.append("скачивание %s: %s" % (path, mask(str(error))))
         else:
             if status == 200 and body:
-                return _save(body, task, out_dir, fmt, task_id)
+                return _save(body, task, out_dir, fmt, file_id)
             attempts.append("скачивание %s: банк ответил %s" % (path, status))
     url = task.get("url")
     if url:
         status, _headers, body = transport("GET", url)
         if status == 200 and body:
-            return _save(body, task, out_dir, fmt, task_id)
+            return _save(body, task, out_dir, fmt, file_id)
         _error("скачивание по url задачи", status, body)
     if attempts:
         raise ChainError("скачать файл задачи %s не удалось: %s. Fallback — печатная "
@@ -187,11 +193,15 @@ def _save(body, task, out_dir, fmt, task_id):
 
 
 def print_statement(account_number, statement_date, fmt="PDF", need_sign=False,
-                    single_file=False, with_attachments=True, out_dir="out",
+                    single_file=False, with_attachments=True, out_dir="out", *,
                     transport=None, poll_interval=3, timeout_total=180,
                     files_format=None, encoding="WINDOWS", api_base_files=None,
-                    sleep=None, clock=None):
+                    sleep=None, clock=None) -> Path:
     """Сохранить печатную форму (fmt) или экспорт (files_format) выписки; вернуть Path.
+
+    Контракт (его копируют скиллы Tasks 4–8): параметры цепочки после `out_dir` —
+    только именованные; транспорт, переданный 8-м позиционным аргументом, — TypeError,
+    а не тихо подменённый транспорт.
 
     transport=None -> mTLS из окружения (get_env_config/request). Тесты передают
     мок `transport(method, path, *, query=None, base=None) -> (status, headers, body)`

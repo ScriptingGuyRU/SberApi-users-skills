@@ -54,8 +54,11 @@ def _default_transport():
 
 
 def decode_transaction_print(operation_id, account_number, operation_date,
-                             fmt="PDF", out_dir="out", transport=None):
-    """Сохранить печатную форму операции в out_dir и вернуть Path."""
+                             fmt="PDF", out_dir="out", *, transport=None) -> Path:
+    """Сохранить печатную форму операции в out_dir и вернуть Path.
+
+    `transport` — только именованный (контракт копируют скиллы Tasks 4–8).
+    """
     if fmt not in FORMATS:
         raise ChainError("format=%r: допустимо только %s" % (fmt, "|".join(FORMATS)))
     if transport is None:

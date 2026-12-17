@@ -2,13 +2,26 @@
 
 Пересказ своими словами; дословно — только пути, поля/типы, enum, scope, лимиты и
 sandbox-фикстуры (публичная раздача). Источник каждого поля — ссылка в шапке
-карточки (`.md`-версия отдаёт полные схемы). Группа методов выписки — **5 TPS**.
+карточки (`.md`-версия отдаёт полные схемы). Группа методов выписки — **5 TPS**
+(источник — обзор группы, карточка ниже).
 Выписка доступна за **предыдущие 5 лет + текущий год** (глубже — офис банка).
 
 Связка «номер счёта целиком»: `accountNumber` — `^[0-9]{20}$`; в чат-выводе счёт
 маскируем (последние 4 цифры), если пользователь не просил реквизиты полностью.
 
 ---
+
+## REST: обзор группы методов выписки (источник лимитов и путей)
+- Источник: https://developers.sber.ru/docs/ru/sber-api/specifications/statement/statement-overview.md
+- Лимит группы — **5 TPS**: поллинг задач не чаще 1 раза/с (дельта по умолчанию 3 с),
+  429 — снизить частоту.
+- Глубина истории выписки — предыдущие 5 лет + текущий год.
+- Здесь же задокументированы альтернативные пути работы с файлом задачи:
+  `GET /v1/statement/tasks-for-download/{taskId}` (наряду с
+  `/v1/files/tasks-for-download/{taskId}` из карточки задач) и
+  `GET /v1/statement/download/{fileId}` (хост скачивания — `apifiles…`; см.
+  карточки ниже). Какой путь для задач рабочий на стенде — фиксируется
+  прогоном в `chains.md`.
 
 ## REST: сводка по выписке за день
 - Источник: https://developers.sber.ru/docs/ru/sber-api/specifications/statement/summary.md
@@ -77,8 +90,9 @@ sandbox-фикстуры (публичная раздача). Источник �
 - Ответ 200: тот же цикл — `int64 taskId` → задача → скачивание.
 
 ## REST: статус задачи на скачивание
-- Источник: https://developers.sber.ru/docs/ru/sber-api/specifications/files/task-for-download.md
-  (в docs выписок есть второй путь — `/v1/statement/tasks-for-download/{taskId}`;
+- Источники: https://developers.sber.ru/docs/ru/sber-api/specifications/files/task-for-download.md
+  и https://developers.sber.ru/docs/ru/sber-api/specifications/statement/statement-task-for-download.md
+  (в docs выписок второй путь — `/v1/statement/tasks-for-download/{taskId}`;
   рабочий фиксируется прогоном, см. `chains.md`)
 - `GET /fintech/api/v1/files/tasks-for-download/{taskId}`
 - Scope: `FILES`

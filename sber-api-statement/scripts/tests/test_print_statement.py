@@ -171,6 +171,29 @@ class TestHappyPath(_Base):
         self.assertIn(TASK_URL, transport.paths())
 
 
+class TestContract(_Base):
+    def test_transport_as_eighth_positional_raises_typeerror(self):
+        # контракт брифа: параметры цепочки после out_dir — только именованные;
+        # транспорт 8-м позиционным аргументом не должен подставляться молча
+        with self.assertRaises(TypeError):
+            print_statement("40702810340399653236", "2026-12-16", "PDF",
+                            True, True, True, "out", Transport([]))
+
+    def test_file_id_taken_from_task_id_not_step_one_task_id(self):
+        # fileId = id задачи из ответа поллинга (chains.md, methods.md), taskId — фолбэк
+        task = {"id": 900000000001, "state": "EXECUTED",
+                "filename": "vypiska.pdf", "url": TASK_URL}
+        download_path = "MultiaccountStatements/v1/statement/download/900000000001"
+        transport = Transport([
+            (PRINT_PATH, lambda _n: (200, {}, json.dumps(TASK_ID).encode())),
+            (POLL_FILES_PATH, lambda _n: (200, {}, json.dumps(task, ensure_ascii=False).encode("utf-8"))),
+            (download_path, lambda _n: (200, {}, PDF_BYTES)),
+        ])
+        path = self.run_chain(transport)
+        self.assertTrue(os.path.isfile(str(path)), str(path))
+        self.assertEqual(transport.calls[2][1], download_path)
+
+
 class TestExpired(_Base):
     def test_expired_is_recreate_not_bank_error(self):
         transport = Transport([
