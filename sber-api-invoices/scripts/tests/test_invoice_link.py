@@ -4,7 +4,8 @@
 Сеть не нужна: транспорт подставляется инъекцией `transport=` с договором
 `transport(method, path, query=None, base=None, headers=None) -> (status, headers, body)`
 (тот же договор, что у `sber_http.request`, но путь уже с подставленным id).
-Часы — `now=` (aware datetime), чтобы срок жизни ссылки считался детерминированно.
+Часы в TTL-тестах — явный `now=` (aware datetime) в `expiry_warning(info, now=...)`:
+`invoice_link` время не читает, детерминизм даёт только эта точка отсчёта.
 
 Запуск из папки скилла:
     python -m unittest discover -s scripts/tests -v
@@ -85,7 +86,7 @@ class Transport(object):
 class TestParsing(unittest.TestCase):
     def test_parses_print_link_and_uploaded_doc_id(self):
         transport = Transport([(200, {}, invoice_body())])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertEqual(info["link"], PRINT_LINK)
         self.assertEqual(info["life_time"], 72)
         self.assertEqual(info["life_time_unit"], "hour")
@@ -97,7 +98,7 @@ class TestParsing(unittest.TestCase):
     def test_accepts_short_key_link_inside_payment_invoice(self):
         # docs встречаются оба имени блока ссылки — читать оба, не выдумывая третий
         transport = Transport([(200, {}, invoice_body(link_key="link"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertEqual(info["link"], PRINT_LINK)
 
     def test_accepts_create_response_shape_without_wrapper(self):
@@ -108,13 +109,13 @@ class TestParsing(unittest.TestCase):
                            "link": {"link": PRINT_LINK, "lifeTime": 72,
                                     "lifeTimeUnit": "hour"}}).encode("utf-8")
         transport = Transport([(201, {}, body)])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertEqual(info["link"], PRINT_LINK)
         self.assertEqual(info["life_time"], 72)
 
     def test_body_as_str_is_accepted(self):
         transport = Transport([(200, {}, invoice_body().decode("utf-8"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertEqual(info["link"], PRINT_LINK)
 
     def test_missing_id_is_rejected_before_network(self):
@@ -122,7 +123,7 @@ class TestParsing(unittest.TestCase):
         for bad in ("", None, "12345", "4763ed99-1825-4897-8c16-03cdceaf7f3/",
                     "../../admin/users"):
             with self.assertRaises(ValueError):
-                invoice_link(bad, transport=transport, now=NOW)
+                invoice_link(bad, transport=transport)
         self.assertEqual(transport.calls, [])
 
     def test_transport_as_positional_raises_typeerror(self):
@@ -134,7 +135,7 @@ class TestParsing(unittest.TestCase):
 class TestRequestIdHeader(unittest.TestCase):
     def test_x_rq_uid_is_uuid4_and_is_sent(self):
         transport = Transport([(200, {}, invoice_body())])
-        invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        invoice_link(INVOICE_ID, transport=transport)
         value = transport.headers().get("X-Rq-Uid")
         self.assertIsNotNone(value, "заголовок X-Rq-Uid обязателен для метода")
         parsed = uuid.UUID(str(value))
@@ -143,8 +144,8 @@ class TestRequestIdHeader(unittest.TestCase):
 
     def test_each_call_gets_its_own_request_id(self):
         transport = Transport([(200, {}, invoice_body())])
-        invoice_link(INVOICE_ID, transport=transport, now=NOW)
-        invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        invoice_link(INVOICE_ID, transport=transport)
+        invoice_link(INVOICE_ID, transport=transport)
         first = transport.calls[0][4]["X-Rq-Uid"]
         second = transport.calls[1][4]["X-Rq-Uid"]
         self.assertNotEqual(first, second)
@@ -155,7 +156,7 @@ class TestNotFound(unittest.TestCase):
         transport = Transport([(404, {}, notice_body("DATA_NOT_FOUND_EXCEPTION",
                                                     "Данные не найдены"))])
         with self.assertRaises(ChainError) as caught:
-            invoice_link(INVOICE_ID, transport=transport, now=NOW)
+            invoice_link(INVOICE_ID, transport=transport)
         message = str(caught.exception)
         self.assertIn("счёт не найден", message)
         self.assertIn("DATA_NOT_FOUND_EXCEPTION", message)
@@ -168,7 +169,7 @@ class TestNotFound(unittest.TestCase):
                                          "message": "Данные не найдены",
                                          "referenceId": REFERENCE_ID})])
         with self.assertRaises(ChainError) as caught:
-            invoice_link(INVOICE_ID, transport=transport, now=NOW)
+            invoice_link(INVOICE_ID, transport=transport)
         message = str(caught.exception)
         self.assertIn("счёт не найден", message)
         self.assertIn(REFERENCE_ID, message)
@@ -179,7 +180,7 @@ class TestNotFound(unittest.TestCase):
                           ).encode("utf-8")
         transport = Transport([(200, {}, body)])
         with self.assertRaises(ChainError) as caught:
-            invoice_link(INVOICE_ID, transport=transport, now=NOW)
+            invoice_link(INVOICE_ID, transport=transport)
         message = str(caught.exception)
         self.assertIn("печатн", message)
         self.assertIn("ERROR", message)
@@ -192,7 +193,7 @@ class TestSecretsNeverLeak(unittest.TestCase):
         transport = Transport([(401, {}, notice_body(
             "UNAUTHORIZED", "accessToken not found by value =%s" % TOKEN))])
         with self.assertRaises(ChainError) as caught:
-            invoice_link(INVOICE_ID, transport=transport, now=NOW)
+            invoice_link(INVOICE_ID, transport=transport)
         message = str(caught.exception)
         self.assertNotIn(TOKEN, message)
         self.assertIn(REFERENCE_ID, message)
@@ -216,7 +217,7 @@ class TestSecretsNeverLeak(unittest.TestCase):
         blob = "SGVsbG8=" + "A" * 4000  # похожий на base64 блоб из тела ошибки
         transport = Transport([(500, {}, ("<html>%s</html>" % blob).encode("utf-8"))])
         with self.assertRaises(ChainError) as caught:
-            invoice_link(INVOICE_ID, transport=transport, now=NOW)
+            invoice_link(INVOICE_ID, transport=transport)
         message = str(caught.exception)
         self.assertNotIn(blob, message)
         self.assertLess(len(message), 1200)
@@ -237,35 +238,35 @@ class TestSecretsNeverLeak(unittest.TestCase):
 class TestTtlWarnings(unittest.TestCase):
     def test_zero_life_time_warns(self):
         transport = Transport([(200, {}, invoice_body(life_time=0))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIn("ссылка могла истечь", expiry_warning(info, now=NOW))
 
     def test_negative_life_time_warns(self):
         transport = Transport([(200, {}, invoice_body(life_time=-5))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIn("ссылка могла истечь", expiry_warning(info, now=NOW))
 
     def test_deadline_already_passed_warns(self):
         transport = Transport([(200, {}, invoice_body(life_time=72, unit="hour",
                                                       created="2026-12-01T10:00:00Z"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIn("ссылка могла истечь", expiry_warning(info, now=NOW))
 
     def test_unknown_life_time_unit_warns(self):
         transport = Transport([(200, {}, invoice_body(unit="fortnight"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIn("ссылка могла истечь", expiry_warning(info, now=NOW))
 
     def test_missing_life_time_warns(self):
         body = json.dumps({"paymentInvoice": {"bankStatus": "SENT",
                                               "link": {"link": PRINT_LINK}}}).encode("utf-8")
         transport = Transport([(200, {}, body)])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIn("ссылка могла истечь", expiry_warning(info, now=NOW))
 
     def test_expired_bank_status_says_recreate_not_bank_error(self):
         transport = Transport([(200, {}, invoice_body(bank_status="EXPIRED"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         warning = expiry_warning(info, now=NOW)
         self.assertIn("ссылка могла истечь", warning)
         self.assertIn("пересоздай", warning)
@@ -274,17 +275,17 @@ class TestTtlWarnings(unittest.TestCase):
     def test_fresh_link_has_no_warning(self):
         transport = Transport([(200, {}, invoice_body(life_time=72, unit="hour",
                                                       created="2026-12-17T10:00:00Z"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIsNone(expiry_warning(info, now=NOW))
 
     def test_day_unit_is_understood(self):
         transport = Transport([(200, {}, invoice_body(life_time=3, unit="day",
                                                      created="2026-12-17T10:00:00Z"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIsNone(expiry_warning(info, now=NOW))
         transport = Transport([(200, {}, invoice_body(life_time=1, unit="minute",
                                                       created="2026-12-17T10:00:00Z"))])
-        info = invoice_link(INVOICE_ID, transport=transport, now=NOW)
+        info = invoice_link(INVOICE_ID, transport=transport)
         self.assertIn("ссылка могла истечь", expiry_warning(info, now=NOW))
 
 

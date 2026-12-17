@@ -120,10 +120,12 @@
   payerRequisites, payeeRequisites, services[], totalAmount, currency,
   totalVatAmount, costToPay, direction (`INCOMING`|`OUTGOING`), sendSms, sendEmail,
   phoneNumber, externalPrintLink{link, lifeTime, lifeTimeUnit}, uploadedDocId (uuid) }`.
-- Поле блока ссылки в этом методе называется `externalPrintLink`, в части примеров и
-  в карточках статуса — `link`; читающий скрипт `scripts/invoice_link.py` понимает оба
-  имени и не выдумывает третье. `uploadedDocId` — идентификатор загруженного документа
-  (если счёт пришёл файлом).
+- В контракте метода блок называется `externalPrintLink`, внутреннее поле блока — `link`
+  (в `get-payment-invoice.md` `link` встречается только так); вариант `paymentInvoice.link`
+  — сокращение из плана/спека, документацией не подтверждён (в карточках статуса блока
+  ссылки нет). Читающий скрипт `scripts/invoice_link.py` понимает оба имени и не выдумывает
+  третье — какое имя отдаёт стенд, фиксирует первый прогон (чек-лист `chains.md`).
+  `uploadedDocId` — идентификатор загруженного документа (если счёт пришёл файлом).
 - Это источник для «оплати входящий счёт»: сверяем `services[]`, `totalAmount`,
   `currency`, `payeeRequisites` и `direction` до подтверждения человеком.
 - `404 DATA_NOT_FOUND_EXCEPTION` = счёта с таким id нет → «счёт не найден», сверить id

@@ -57,9 +57,10 @@ from sber_http import (  # noqa: E402
 INVOICE_PATH = "/fintech/api/v1/payment-invoice/{paymentInvoiceId}"
 SCOPE = "BILL_INVOICE"
 
-# Имя блока ссылки на печатную форму: в get-payment-invoice.md — externalPrintLink,
-# в autocreate-external (201) и в части примеров — link. Читаем оба, третьего не
-# выдумываем.
+# Имя блока ссылки на печатную форму: в контрактах и 200 (get-payment-invoice), и 201
+# (autocreate-external) блок — externalPrintLink, `link` в схемах только внутреннее его
+# поле; paymentInvoice.link — сокращение из плана/спека. Читаем оба имени (стенд
+# разрешит), третьего не выдумываем.
 LINK_KEYS = ("externalPrintLink", "link")
 CREATED_KEYS = ("createDateTime", "updateDateTime", "issueDate")
 
@@ -218,7 +219,7 @@ def _to_utc(moment):
     return moment.astimezone(timezone.utc)
 
 
-def invoice_link(payment_invoice_id, *, transport=None, now=None) -> dict:
+def invoice_link(payment_invoice_id, *, transport=None) -> dict:
     """Ссылка на печатную форму счёта + TTL + статус банка (только чтение).
 
     Возврат: {"link": str, "life_time": int|None, "life_time_unit": str|None,
@@ -226,8 +227,8 @@ def invoice_link(payment_invoice_id, *, transport=None, now=None) -> dict:
               "created_at": str|None}.
     transport=None -> mTLS из окружения (get_env_config/request); тесты передают мок
     `transport(method, path, *, query=None, base=None, headers=None) ->
-    (status, headers, body)`. `now` — точка отсчёта TTL (тесты/агент со своим
-    временем); по умолчанию — текущее время в UTC.
+    (status, headers, body)`. Часы функция не читает: TTL считает `expiry_warning`,
+    которой точку отсчёта передают явно через `now`.
     """
     invoice_id = _check_id(payment_invoice_id)
     if transport is None:
