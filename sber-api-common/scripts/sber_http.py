@@ -26,11 +26,17 @@ Python 3.8+, только стандартная библиотека. Секр�
     HTTP-ошибки (4xx/5xx) возвращаются как есть: `request` их не преобразует,
     разбор делает вызывающий скилл через `parse_notice`.
 
-Тело ответа с `status >= 400` замашивается НА ГРАНИЦЕ транспорта (банк печатает
-токен в тексте 401) с сохранением контракта `bytes`: доменный скилл вправе напечатать
-`print(status, body)` и не показать секрет. Маскируются все секреты, которые когда-либо
-были переданы в `Config` (в том числе устаревший токен), плюс текущие значения из
-окружения — см. `register_secret`.
+Тело ответа с `status >= 400` и ВСЕ заголовки ответа замашиваются НА ГРАНИЦЕ транспорта
+(банк печатает токен в тексте 401 и эхом в `WWW-Authenticate`) с сохранением контракта
+`bytes`: доменный скилл вправе напечатать `print(status, headers, body)` и не показать
+секрет. Маскируются все секреты, которые когда-либо были переданы в `Config` (в том
+числе устаревший токен), плюс текущие значения из окружения — см. `register_secret`.
+
+На границе работает только детерминированная маска (`_mask_deterministic`): PEM-блоки,
+точные значения секретов и значения сразу после меток `accessToken`/`Authorization`/
+`Bearer`. Эвристика «любой UUID в строке, где упомянут токен» остаётся у публичного
+`mask` для свободных текстов — на границе она уничтожала бы `referenceId` (артефакт
+обращения в поддержку) и `taskId` в компактном JSON.
 
 Повторы: `retries` — число повторных попыток при СЕТЕВОМ сбое, и только для
 read-only методов (`GET`, `HEAD`). Ответы 4xx/5xx никогда не повторяются:
@@ -198,6 +204,23 @@ _TOKENISH_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([^\s\"',;}]+)")
 _AUTH_LABEL_RE = re.compile(r"(?i)access[\s_-]?token|authorization|bearer|x-authorization")
 
+# Значение, присоединённое к метке секрета: `"accessToken":"<токен>"`,
+# `accessToken not found by value =<токен>`, `Authorization: <токен>`. В отличие от
+# `_TOKENISH_RE` (строка целиком) подменяется ТОЛЬКО значение после метки, поэтому
+# `referenceId`, `taskId` и `X-Correlation-Id` в компактном JSON (где они стоят в
+# одной строке с меткой) остаются целыми. Ограничители
+# `, ; { } [ ] " ' < > = :` не дают gap'у перепрыгнуть в соседнее поле JSON.
+_TOKEN_ECHO_RE = re.compile(
+    r"(?xi)(?P<pre>"
+    r"(?<![\w-])(?:access[\s_-]?token|authorization|client[\s_-]?secret|token)\b"
+    r"[\"']?[^,;{}\[\]\"'<>=:\n]{0,60}?[=:][ \t]*)"
+    r"(?P<val>(?!bearer\b|basic\b|token\b|none\b|null\b|true\b|false\b)"
+    r"[^\s\"',;}\]<>]{6,})")
+
+
+def _mask_echo(match):
+    return match.group("pre") + MASKED
+
 
 def _secret_values():
     """Значения секретов, которые нельзя показывать даже по частям.
@@ -215,14 +238,36 @@ def _secret_values():
     return sorted(values, key=len, reverse=True)
 
 
-def _mask_string(text):
+def _mask_deterministic(text):
+    """Маска без эвристики «вся строка»: только PEM, точные секреты, значения по меткам.
+
+    Это слой, который безопасно применять к чужим данным (телам ответов, заголовкам):
+    он ничего не вырезает «на глазок», поэтому идентификаторы (`referenceId`, `taskId`,
+    `internalErrorCode`) и пользовательские поля выживают, а секреты уходят. Порядок
+    важен: `Bearer` обрабатывается раньше, иначе `_TOKEN_ECHO_RE` принял бы само слово
+    `Bearer` за значение метки `Authorization`.
+    """
     text = _PEM_RE.sub(MASKED, text)
     for secret in _secret_values():
         text = text.replace(secret, MASKED)
+    text = _BEARER_RE.sub(lambda m: m.group(1) + MASKED, text)
+    return _TOKEN_ECHO_RE.sub(_mask_echo, text)
+
+
+def _mask_string(text):
+    """Маска произвольного текста: детерминированный слой плюс эвристика по UUID.
+
+    `_TOKENISH_RE` (любой UUID-подобный токен в строке, где упомянут `accessToken`,
+    `authorization` или `bearer`) остаётся только здесь — для свободных текстов и
+    `parse_notice`, где формат значения неизвестен и лучше потерять UUID, чем токен.
+    На границу транспорта (`_mask_error_body`, `_mask_headers`) он не распространяется:
+    в компактном JSON такая строка содержит ещё и `referenceId`, который поддержка
+    просит целиком (references/oshibki.md).
+    """
+    text = _mask_deterministic(text)
     lines = []
     for line in text.splitlines(True):
         if _AUTH_LABEL_RE.search(line):
-            line = _BEARER_RE.sub(lambda m: m.group(1) + MASKED, line)
             line = _TOKENISH_RE.sub(MASKED, line)
         lines.append(line)
     return "".join(lines)
@@ -498,16 +543,61 @@ def _retry_sleep(attempt):
 def _mask_error_body(raw):
     """Маскирует тело ошибки на границе транспорта, сохраняя контракт `bytes`.
 
-    `mask` работает и со str, и с bytes, но отдаёт str; наружу `request` обязан
-    вернуть исходный тип, иначе копии в доменных скиллах перестанут разбирать JSON
-    (`json.loads` на str работает, но тесты и код скиллов опираются на bytes).
-    Невалидный UTF-8 (например бинарный ответ 5xx) проходит через `errors="replace"`.
+    Применяется `_mask_deterministic` (PEM + точные значения секретов реестра +
+    значения после меток `accessToken`/`Authorization`/`Bearer`), а НЕ эвристика
+    «всю строку»: тело 401 приходит одной строкой, и на ней же живут `referenceId`
+    (артефакт обращения в поддержку) и `taskId` (ручка поллинга). Тип возвращается
+    исходный (`bytes` → `bytes`, `str` → `str`), иначе копии в доменных скиллах
+    перестают разбирать JSON и печатают `b'...'`.
+
+    Бинарное тело (gzip 5xx, кусок PDF/QR), которое не декодируется как UTF-8,
+    обрабатывается БЕЗ `errors="replace"`: иначе маскирование испортило бы байты, а
+    скилл сохранил бы нечитаемый файл. Вместо декодирования с потерями берём обратимое
+    представление latin-1 (каждый байт ↔ один символ, обратно — те же байты) и
+    дополнительно вырезаем секрет на уровне байтов его UTF-8-представления
+    (кириллический пароль контейнера).
     """
     if raw is None or raw == b"" or raw == "":
         return raw
     if isinstance(raw, (bytes, bytearray)):
-        return _mask_string(bytes(raw).decode("utf-8", "replace")).encode("utf-8", "replace")
+        raw = bytes(raw)
+        try:
+            return _mask_deterministic(raw.decode("utf-8")).encode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        masked = _mask_deterministic(raw.decode("latin-1")).encode("latin-1")
+        for secret in _secret_values():
+            needle = secret.encode("utf-8", "replace")
+            if needle and needle in masked:
+                masked = masked.replace(needle, MASKED.encode("ascii"))
+        return masked
+    if isinstance(raw, str):
+        return _mask_deterministic(raw)
     return mask(raw)
+
+
+def _mask_header_value(value):
+    """Маска одного значения заголовка ответа (списки и кортежи — поэлементно)."""
+    if isinstance(value, str):
+        return _mask_deterministic(value)
+    if isinstance(value, (bytes, bytearray)):
+        return _mask_error_body(value)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_mask_header_value(item) for item in value)
+    return value
+
+
+def _mask_headers(headers):
+    """Значения заголовков ответа замашиваются на той же границе, что и тело ошибки.
+
+    Инфраструктура Сбера отдаёт эхо токена в `WWW-Authenticate` и в своих `X-*-Token`,
+    причём и на 2xx; `transport.md` обещает, что вывод `request` безопасен целиком.
+    Имена заголовков не меняются, значения — только детерминированный слой, поэтому
+    `X-Correlation-Id` с UUID остаётся целым.
+    """
+    if not isinstance(headers, dict):
+        return headers
+    return dict((name, _mask_header_value(value)) for name, value in headers.items())
 
 
 def request(method, path, *, query=None, json_body=None, headers=None, base=None,
@@ -530,9 +620,12 @@ def request(method, path, *, query=None, json_body=None, headers=None, base=None
         config         — готовый `Config`; по умолчанию читается окружение.
 
     Ответ 4xx/5xx возвращается как есть, повторам не подлежит; его тело предварительно
-    проходит `mask` — банк печатает токен в тексте 401, так что `print(status, body)`
-    в доменном скилле безопасен. Тело успешного ответа не меняется: скилл обязан
-    показать данные пользователя полностью. Сетевой сбой после исчерпания повторов —
+    проходит детерминированную маску (`_mask_error_body`) — банк печатает токен в тексте
+    401, так что `print(status, body)` в доменном скилле безопасен, а `referenceId` и
+    `taskId` в этом же теле остаются целыми (их спрашивает поддержка). Заголовки ответа
+    замашиваются тем же слоем всегда (2xx тоже): эхо токена приходит в `WWW-Authenticate`
+    и `X-*-Token`, имена заголовков не меняются. Тело успешного ответа не меняется: скилл
+    обязан показать данные пользователя полностью. Сетевой сбой после исчерпания повторов —
     `TransportError` с замашенным текстом.
     """
     if config is None and opener is None:
@@ -562,6 +655,7 @@ def request(method, path, *, query=None, json_body=None, headers=None, base=None
             raise TransportError("нет ответа от Sber API (%s %s): %s"
                                  % (method.upper(), url, mask(_text(error))))
         status = int(status)
+        response_headers = _mask_headers(response_headers)
         if status >= 400:
             response_body = _mask_error_body(response_body)
         return status, response_headers, response_body

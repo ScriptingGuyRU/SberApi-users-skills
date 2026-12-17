@@ -587,6 +587,158 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(payload, out)                  # данные пользователя целиком
 
 
+REF_ID = "22a6dd81-103a-4d3a-8e9b-0ba4b527f5f6"
+TASK_ID = "0f9e8d7c-6b5a-4321-9876-543210fedcba"
+STRANGER = "7777cccc-1111-2222-3333-444455556666-9"
+
+
+def compact_notice_bytes(token):
+    """Тело 401 ОДНОЙ строкой: метка токена и referenceId живут на одном «линии» месте."""
+    return ('{"cause":"UNAUTHORIZED","message":"accessToken not found by value =' + token
+            + '","referenceId":"' + REF_ID + '","taskId":"' + TASK_ID + '"}').encode("utf-8")
+
+
+class BoundaryMaskingTests(unittest.TestCase):
+    """Маска на границе транспорта детерминированна: секреты уходят, идентификаторы — нет.
+
+    `referenceId` — артефакт обращения в поддержку (references/oshibki.md), `taskId` —
+    ручка поллинга задачи. Граница не имеет права их изувечить, иначе скилл печатает
+    ошибку, по которой ничего не разбирается.
+    """
+
+    def test_compact_error_body_keeps_reference_id_and_task_id(self):
+        opener = FakeOpener([("401", {"Content-Type": ["application/json"]},
+                              compact_notice_bytes(TOKEN))])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            status, _, out = sber_http.request("GET", "/fintech/api/v1/payments/1/state",
+                                               opener=opener, config=make_config())
+        self.assertEqual(401, status)
+        self.assertIsInstance(out, bytes)
+        text = out.decode("utf-8")
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("***", text)
+        self.assertIn(REF_ID, text)
+        self.assertIn(TASK_ID, text)
+        self.assertEqual("UNAUTHORIZED", json.loads(text)["cause"])
+
+    def test_printed_body_and_parsed_notice_agree_on_reference_id(self):
+        """Одно и то же тело, напечатанное и разобранное, даёт ОДИН referenceId."""
+        opener = FakeOpener([("401", {}, compact_notice_bytes(TOKEN))])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            _, _, out = sber_http.request("GET", "/v1/payments/x/state",
+                                          opener=opener, config=make_config())
+            notice = sber_http.parse_notice(out)
+        self.assertEqual(REF_ID, notice["referenceId"])
+        self.assertIn(REF_ID, out.decode("utf-8"))
+        self.assertIn("***", notice["message"])
+        self.assertNotIn(TOKEN, json.dumps(notice, ensure_ascii=False))
+        self.assertEqual(json.loads(out.decode("utf-8"))["message"], notice["message"])
+
+    def test_boundary_mask_does_not_depend_on_json_whitespace(self):
+        """Компактный и pretty JSON одного и того же Notice маскируются одинаково."""
+        obj = {"cause": "UNAUTHORIZED",
+               "message": "accessToken not found by value =%s" % TOKEN,
+               "referenceId": REF_ID, "taskId": TASK_ID}
+        texts = []
+        for dump in (lambda o: json.dumps(o, ensure_ascii=False),
+                     lambda o: json.dumps(o, ensure_ascii=False, indent=2)):
+            opener = FakeOpener([("401", {}, dump(obj).encode("utf-8"))])
+            with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+                _, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=make_config())
+            texts.append(out.decode("utf-8"))
+        for text in texts:
+            self.assertNotIn(TOKEN, text)
+            self.assertIn(REF_ID, text)
+            self.assertIn(TASK_ID, text)
+        self.assertEqual(json.loads(texts[0]), json.loads(texts[1]))
+
+    def test_unknown_token_echo_after_label_is_masked_without_registry(self):
+        """Токен, которого нет ни в env, ни в реестре, всё равно под маской — он после метки."""
+        opener = FakeOpener([("401", {}, compact_notice_bytes(STRANGER))])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            _, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=make_config())
+        text = out.decode("utf-8")
+        self.assertNotIn(STRANGER, text)
+        self.assertIn(REF_ID, text)
+        self.assertIn(TASK_ID, text)
+
+    def test_bearer_value_in_html_error_body_is_masked(self):
+        body = ("<html>401 Authorization is invalid: Bearer %s</html>" % STRANGER).encode("utf-8")
+        opener = FakeOpener([("401", {"Content-Type": ["text/html"]}, body)])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            _, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=make_config())
+        text = out.decode("utf-8")
+        self.assertNotIn(STRANGER, text)
+        self.assertIn("Bearer ***", text)
+
+    def test_no_leak_no_collateral_when_only_the_label_is_present(self):
+        """Метка есть, секрета нет → тело возвращается байт в байт (никакой порчи)."""
+        body = ('{"cause":"UNAUTHORIZED","message":"no Authorization header supplied",'
+                '"referenceId":"%s","internalErrorCode":"235.1-1000"}' % REF_ID).encode("utf-8")
+        opener = FakeOpener([("401", {"Content-Type": ["application/json"]}, body)])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            _, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=make_config())
+        self.assertEqual(body, out)
+
+    def test_response_headers_are_masked(self):
+        headers = {
+            "WWW-Authenticate": "Bearer " + TOKEN,
+            "X-Echo-Token": "accessToken=" + TOKEN,
+            "X-Correlation-Id": REF_ID,
+            "Content-Type": ["application/json"],
+        }
+        opener = FakeOpener([("401", headers, b'{"cause":"UNAUTHORIZED"}')])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            _, response_headers, _ = sber_http.request("GET", "/v1/x",
+                                                       opener=opener, config=make_config())
+        blob = json.dumps(response_headers, ensure_ascii=False)
+        self.assertNotIn(TOKEN, blob)
+        self.assertEqual("Bearer ***", response_headers["WWW-Authenticate"])
+        self.assertEqual("accessToken=***", response_headers["X-Echo-Token"])
+        self.assertEqual(REF_ID, response_headers["X-Correlation-Id"])
+        self.assertEqual(["application/json"], response_headers["Content-Type"])
+
+    def test_success_response_headers_are_masked_but_body_is_not(self):
+        opener = FakeOpener([("200", {"X-Token-Echo": "token " + TOKEN},
+                              ('{"state":"DONE","taskId":"%s"}' % TASK_ID).encode("utf-8"))])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            status, response_headers, body = sber_http.request(
+                "GET", "/v1/files/tasks-for-download/1", opener=opener, config=make_config())
+        self.assertEqual(200, status)
+        self.assertNotIn(TOKEN, json.dumps(response_headers))
+        self.assertIn(TASK_ID, body.decode("utf-8"))    # тело успешного ответа не трогаем
+
+    def test_binary_error_body_is_returned_byte_for_byte(self):
+        raw = b"\x1f\x8b\x08\x00\x00\x00gateway\xff\xfe\x80\x00gzip"
+        opener = FakeOpener([("502", {}, raw)])
+        status, _, out = sber_http.request("GET", "/v1/statement/download/1",
+                                           opener=opener, config=make_config())
+        self.assertEqual(502, status)
+        self.assertIsInstance(out, bytes)
+        self.assertEqual(raw, out)                      # без секретов байты не портятся
+
+    def test_binary_error_body_masks_ascii_secret_without_corrupting_bytes(self):
+        raw = b"\xff\xfe" + TOKEN.encode("ascii") + b"\x00\x81gzipblob"
+        opener = FakeOpener([("502", {}, raw)])
+        with mock.patch.dict(os.environ, {"SBERAPI_ACCESS_TOKEN": TOKEN}, clear=True):
+            _, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=make_config())
+        self.assertNotIn(TOKEN.encode("ascii"), out)
+        self.assertIn(b"***", out)
+        self.assertTrue(out.startswith(b"\xff\xfe"), out)
+        self.assertTrue(out.endswith(b"\x00\x81gzipblob"), out)
+
+    def test_binary_error_body_masks_non_ascii_secret(self):
+        password = "пароль-контейнера-4417"
+        raw = b"\x00\x82" + password.encode("utf-8") + b"\x83\xff"
+        opener = FakeOpener([("500", {}, raw)])
+        with mock.patch.dict(os.environ, {"SBERAPI_PFX_PASSWORD": password}, clear=True):
+            _, _, out = sber_http.request("GET", "/v1/x", opener=opener, config=make_config())
+        self.assertNotIn(password.encode("utf-8"), out)
+        self.assertIn(b"***", out)
+        self.assertTrue(out.startswith(b"\x00\x82"), out)
+        self.assertTrue(out.endswith(b"\x83\xff"), out)
+
+
 class MaterializePemTests(unittest.TestCase):
 
     def test_without_openssl_points_to_pem_path(self):
