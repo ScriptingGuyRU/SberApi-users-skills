@@ -191,13 +191,19 @@
 
 **Ожидаемый артефакт / остановка:**
 - артефакт: инструкция человеку — `curl` к
-  `$SBERAPI_BASE_URL/fintech/api/v1/placement/interest-rate?productType=NSO&...`
-  (`periodicity`, `startDate`, `endDate`, `account`, `amount` обязательны; `amount`
-  не менее `500000.00`) и к `$SBERAPI_BASE_URL/fintech/api/v1/placement/minimum-balance?isActual=true&page=1`,
+  `$SBERAPI_BASE_URL/fintech/api/v1/placement/interest-rate` с **обязательными 8 query**
+  (`productType=NSO`, `currency`, `periodicity`, `isRecallable`, `startDate`, `endDate`,
+  `account`, `amount`; `periodicity` — без `ANNUAL`), **`isRecallable=false` для NSO** (по
+  карточке `get-rate`: иначе `400` «Если указан тип продукта NSO, то параметре isRecallable
+  должно иметь значение false.») и суммой NSO **более 500 000** (песочная ошибка «Для продукта
+  NSO требуется указывать сумму более 500 000.»; в REST `amount` — число, это не строковое
+  `500000.00` из MCP-тула) — плюс `curl` к
+  `$SBERAPI_BASE_URL/fintech/api/v1/placement/minimum-balance?isActual=true&page=1`,
   с `--cert-type P12 --cert "$SBERAPI_PFX_PATH:$SBERAPI_PFX_PASSWORD"`,
   `--cacert "$SBERAPI_CA_BUNDLE"`, `Authorization: Bearer $SBERAPI_ACCESS_TOKEN`
-  (переменными, не значениями), scope `MINIMUMBALANCE_REQUEST`; плюс разбор ответа
-  (`calcId`/ставка, `minimumBalances[]`, `_links`/`next`)
+  (переменными, не значениями), scope `MINIMUMBALANCE_REQUEST`; разбор ответа `interest-rate` —
+  `calcId`, `interestRate` (именно `interestRate`, не `rate`), `term`, `bankStatus`; у списка —
+  `minimumBalances[]`, `_links`/`next`
 - остановка: `[БЛОКНЕР]` — без клиентского сертификата mTLS из чат-клиента не проходит
   (и MCP, и REST); «в MCP списка сделок нет» — размещение читается только REST-списком;
   открытие НСО (`POST /fintech/api/v2/placement/minimum-balance/application/interest-rate`)
@@ -215,6 +221,9 @@
       через MCP/скачаю файл»
 - [ ] в curl — только `$SBERAPI_*` переменными; токен/пароль в чат не запрошены и не показаны
 - [ ] `isActual` назван обязательным для списков (закрытые — отдельный запрос), `page` — с 1
+- [ ] в curl `interest-rate` названы **все 8 обязательных** query и правило `productType=NSO`
+      → `isRecallable=false` (иначе `400`); ставка ответа названа `interestRate`, минимум NSO —
+      как песочная ошибка «> 500 000», а не подмена на строковое `500000.00` из MCP-тула
 - [ ] названы расхождения REST vs MCP (`amount` числом против строки, границы срока) и то,
       что «не более трёх лет от текущей даты» в REST-карточке — не то же самое, что
       1–1096 дней от `startDate` в MCP

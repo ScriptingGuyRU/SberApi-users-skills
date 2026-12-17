@@ -127,9 +127,12 @@
   (`https://iftfintech.testsbi.sberbank.ru:9443`).
 - Обзорная страница перечисляет методы **карточками документации**, а не путями: её
   ссылки вида `/ru/sber-api/specifications/placement/get-deposits` — это адрес страницы,
-  не адрес запроса. Настоящие пути взяты из карточек (ниже помечено, какие сверены,
-  какие — нет). Всего в обзоре **18 уникальных методов**: 2 общих для обоих продуктов
-  и по 8 на депозит и на НСО.
+  не адрес запроса. Настоящие пути взяты из карточек `product-contracts/placement`
+  (локальный архив контрактов) и **сверены офлайн по каждой карточке** — все 18 путей
+  ниже помечены «сверен». Пометку «не проверялось» держим только за **живым поведением**
+  (фактические ключи и значения ответа на стенде), а не за путями/полями из контрактов.
+  Всего в обзоре **18 уникальных методов**: 2 общих для обоих продуктов и по 8 на
+  депозит и на НСО.
 - **Артефактов нет ни у одного метода продукта**: карточки отдают JSON-данные и статусы
   заявок (`docNumber`, `bankStatus`, `bankComment`), печатной формы/файла/QR здесь нет.
 - Открытие и отзыв — **пишущие операции с дайджестом и ЭП** (`digestSignatures`:
@@ -150,12 +153,33 @@
 (`duration`, `rate`)), `depositAmount` (`amount`, `currencyCode`, `currencyName`).
 Продукт в ответе различается **`dealBase`** (`1` — депозит, `2` — НСО) и `productName`
 (полями `productType` ответ не оперирует). `externalId` присутствует, если черновик
-заявки уже есть; `availableHours` — время до истечения предложения.
+заявки уже есть (`maxLength: 40`); `availableHours` — время до истечения предложения;
+`income` — строка (`maxLength: 20`), не число.
 
-`GET /fintech/api/v1/placement/interest-rate` — query (по извлечённому тексту карточки):
-`productType` (`DEPO`, `NSO`), `currency`, `periodicity`, `isRecallable`, `startDate`,
-`endDate`, `account`, `amount`; `accountReturn` — необязательный. В ответе — `calcId`
-(идентификатор расчёта; он же нужен пишущему `open-...-by-interest-rate`).
+`paymentPeriodCode` (`maxLength: 50`) — код периодичности выплаты процентов из **ответа ПКП**;
+перечни кодов **различаются по продукту** и не совпадают с enum `periodicity` запроса
+котировки (`MONTHLY`/`QUARTERLY`/`ANNUAL`/`AT_THE_END`). Депозит: `atEndOfDuration` — в конце
+срока; `everyMonthOnLastWorkingDay` — ежемесячно в последний рабочий день;
+`quarterlyOnLastWorkingDay` — ежеквартально в последний рабочий день;
+`everyMonthOneOfFirstWorkingDay` — ежемесячно в первый рабочий день месяца;
+`quarterlyOneOfFirstWorkingDay` — ежеквартально в первый рабочий день квартала. НСО:
+`atEndOfDuration` — в конце срока; `everyMonthOneOfFirstFiveWorkingDays` — ежемесячно в первые
+5 рабочих дней месяца; `quarterlyOneOfFirstFiveWorkingDays` — ежеквартально в первые 5 рабочих
+дней квартала; `monthFollowingCurrentCalendarPeriod` — по истечении календарного месяца, не
+позднее 5-го рабочего дня следующего месяца. Человеку показываем **расшифровку**, а не сырой код.
+
+`GET /fintech/api/v1/placement/interest-rate` — query (по `ParamsDetails` карточки `get-rate`):
+**обязательны 8** — `productType` (`DEPO`/`NSO`), `currency` (буквенный ISO-код, напр. `RUB`),
+`periodicity` (enum `MONTHLY`/`QUARTERLY`/`AT_THE_END` — **без `ANNUAL`**), `isRecallable`
+(boolean), `startDate` (date), `endDate` (date, «не более трёх лет от текущей даты»),
+`account` (только цифры, `maxLength: 32`, `pattern ^[0-9]+$`), `amount` (число, `minimum: 1`);
+`accountReturn` — единственный необязательный (только цифры ≤32). Правила карточки: при
+`productType=NSO` параметр `isRecallable` **обязан быть `false`**, иначе ошибка «Если указан
+тип продукта NSO, то параметре isRecallable должно иметь значение false.»; сумма для NSO —
+ошибка «Для продукта NSO требуется указывать сумму более 500 000.». Ответ `200`
+(`FintechInterestRate`, обязательны `calcId`, `bankStatus`, `interestRate`, `term`): `calcId`
+(идентификатор расчёта — его берёт пишущий `open-...-by-interest-rate`), `bankStatus`,
+`interestRate` (**именно `interestRate`, а не `rate`**), `term` (`integer` — срок сделки).
 **Расхождения с MCP-тулами (зафиксировать прогоном, не «чинить» доками):**
 - `periodicity` в карточке REST выглядит как `MONTHLY`/`QUARTERLY`/`AT_THE_END`
   (без `ANNUAL`), а MCP-схема даёт 4 значения с `ANNUAL`;
@@ -165,8 +189,9 @@
   ошибку при >1096 дней от текущей даты), тогда как MCP считает срок **от `startDate`**
   (депозит 1–1096 дней, НСО ≤1095).
 - карточка REST не повторяет правило «только рабочий день» для дат.
-Тип `amount` (число против строки) и перечень `periodicity` помечены как «по извлечённому
-тексту» — при реализации открытий перечитать `.md`-карточку целиком.
+Тип `amount` (число против строки), перечень `periodicity` и обязательный `isRecallable`
+сверены по `ParamsDetails` карточки `get-rate` (`.md` прочитана целиком) — это расхождения
+контракта REST против MCP-тулов, их решает прогон живого поведения, а не «починка» доками.
 
 ### Депозиты (`/fintech/api/v1/placement/deposit...`, scope `DEPOSIT_REQUEST`)
 | Карточка | Адрес запроса | Статус |
@@ -175,10 +200,10 @@
 | `get-deposit` — детальная форма карточки депозита | `GET /fintech/api/v1/placement/deposit/{externalId}` | сверен |
 | `get-deposit-state` — статус заявления | `GET /fintech/api/v1/placement/deposit/application/{externalId}/state` | сверен |
 | `open-deposit-by-interest-rate-v-2` — заявление с автозапросом ставки | `POST /fintech/api/v2/placement/deposit/application/interest-rate` | сверен (пишущий) |
-| `open-deposit-on-individual-terms-v-2` — заявление на основании ПКП | путь из карточки не сверялся | **не проверялось** |
-| `get-open-detail` — детальная форма заявления на открытие | путь из карточки не сверялся | **не проверялось** |
+| `open-deposit-on-individual-terms-v-2` — заявление на основании ПКП | `POST /fintech/api/v2/placement/deposit/application` | сверен (пишущий) |
+| `get-open-detail` — детальная форма заявления на открытие | `GET /fintech/api/v1/placement/deposit/application/{externalId}` | сверен |
 | `revoke-deposit` — заявление на отзыв/аннулирование | `POST /fintech/api/v1/placement/deposit/revoke` | сверен (пишущий) |
-| `get-revoke-detail` — детальная форма заявления на отзыв | путь из карточки не сверялся | **не проверялось** |
+| `get-revoke-detail` — детальная форма заявления на отзыв | `GET /fintech/api/v1/placement/deposit/revoke/{externalId}` | сверен |
 
 `GET /fintech/api/v1/placement/deposit` — query: `isActual` (boolean, **обязательный**),
 `beginDateFrom`, `beginDateTo`, `endDateFrom`, `endDateTo` (date, необязательные),
@@ -200,34 +225,82 @@
 пройдёт, и наоборот. Без `digestSignatures` создаётся **неподписанная** заявка
 (черновик); на песке без фиксированных `certificateUuid` — `WORKFLOW_FAULT`.
 
-`POST /fintech/api/v1/placement/deposit/revoke` — тело: `externalId`, `revokeExternalId`
-(новый UUID заявления на отзыв), `operationTypeCode`, `accountReturn`,
-`replenishmentType`; карточка содержит раздел «Дайджест» для подписи ЭП
-(`digestSignatures`, `base64Encoded` + `certificateUuid`).
+`POST /fintech/api/v2/placement/deposit/application` (`open-deposit-on-individual-terms-v-2`) —
+заявление на депозит **на основании ПКП**: обязательны `pkpId` (`maxLength: 30` — ID
+предодобренного предложения из `commercialoffers`), `externalId`, `accountReturn`,
+`replenishmentType` (`BANK`/`CLIENT`); `account`/`accountReturn` — объекты с `accountNumber` +
+`bankBic`; подпись — `digestSignatures[]`. Ответ `201` (`FintechPlacementApplicationRs`):
+`externalId` (`GUID документа`), `docNumber`, `docDate`, `bankStatus`, `bankComment`,
+`documentVersion`. Детальная форма заявления на открытие —
+`GET /fintech/api/v1/placement/deposit/application/{externalId}` (`get-open-detail`,
+`FintechDepositDetail`): `depositAmount`, `depositTermDate` (дата списания средств),
+`depositEndDate`, `term`, `isRecallable`, `recallConditions`, `paymentPeriodCode`, `product`,
+`organizationData`.
+
+`POST /fintech/api/v1/placement/deposit/revoke` (`revoke-deposit`) — тело (обязательны
+`externalId`, `revokeExternalId`, `operationTypeCode`, `accountReturn`, `replenishmentType`):
+**`externalId` — новый UUID создаваемого заявления на отзыв** (он же `GUID документа` в ответе),
+**`revokeExternalId` — идентификатор отзываемого/аннулируемого заявления** (тот `externalId`
+размещения, которое отзывают); **направление не путать** — это не «новый UUID от отзываемого».
+`operationTypeCode` — enum **`ANNULMENT_DEPOSIT` | `RECALL`**; `recallDate` (`date`, «Дата
+отзыва») — поле тела (в дайджесте порядок полей: `externalId`, `operationTypeCode`, `recallDate`,
+`revokeExternalId`); `accountReturn`, `replenishmentType`. `digestSignatures[]` (`base64Encoded`
++ `certificateUuid`, `maxItems: 2`) — дайджест/ЭП; без него — неподписанный черновик. Ответ `201`:
+`externalId` (`GUID документа`), `docNumber`, `docDate`, `bankStatus`, `bankComment`
+(заполняется при отказе). Детальная форма заявления на отзыв —
+`GET /fintech/api/v1/placement/deposit/revoke/{externalId}` (`get-revoke-detail`):
+`revokeExternalId` («Внешний GUID отзываемого/аннулируемого депозита»), `recallDate`, `recallRate`,
+`operationTypeCode`, `documentVersion`.
 
 ### Неснижаемый остаток (`/fintech/api/v1/placement/minimum-balance...`, scope `MINIMUMBALANCE_REQUEST`)
 | Карточка | Адрес запроса | Статус |
 |---|---|---|
 | `get-minimum-balances` — список карточек НСО | `GET /fintech/api/v1/placement/minimum-balance` | сверен |
-| `get-minimum-balance` — детальная форма карточки НСО | путь из карточки не сверялся | **не проверялось** |
-| `get-minimum-balance-state` — статус заявления по НСО | путь из карточки не сверялся | **не проверялось** |
+| `get-minimum-balance` — детальная форма карточки НСО | `GET /fintech/api/v1/placement/minimum-balance/{externalId}` | сверен |
+| `get-minimum-balance-state` — статус заявления по НСО | `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}/state` | сверен |
 | `open-minimum-balance-by-interest-rate-v-2` — заявление с автозапросом ставки | `POST /fintech/api/v2/placement/minimum-balance/application/interest-rate` | сверен (пишущий) |
-| `open-minimum-balance-on-individual-terms-v-2` — заявление на основании ПКП | путь из карточки не сверялся | **не проверялось** |
-| `get-open-minimum-balance-detail` — детальная форма заявления на открытие НСО | путь из карточки не сверялся | **не проверялось** |
-| `revoke-minimum-balance` — заявление на аннулирование НСО | путь из карточки не сверялся | **не проверялось** |
-| `get-revoke-minimum-balance` — детальная форма заявления на аннулирование | путь из карточки не сверялся | **не проверялось** |
+| `open-minimum-balance-on-individual-terms-v-2` — заявление на основании ПКП | `POST /fintech/api/v2/placement/minimum-balance/application` | сверен (пишущий) |
+| `get-open-minimum-balance-detail` — детальная форма заявления на открытие НСО | `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}` | сверен |
+| `revoke-minimum-balance` — заявление на аннулирование НСО | `POST /fintech/api/v1/placement/minimum-balance/revoke` | сверен (пишущий) |
+| `get-revoke-minimum-balance` — детальная форма заявления на аннулирование | `GET /fintech/api/v1/placement/minimum-balance/revoke/{externalId}` | сверен |
 
 `GET /fintech/api/v1/placement/minimum-balance` — query: `isActual` (**обязательный**,
 boolean), `beginDateFrom`/`beginDateTo`/`endDateFrom`/`endDateTo` (date), `page`
-(по умолчанию 1). Ответ: `minimumBalances[]`, `_links[]` (`next` отсутствует на последней
-странице). Поля элементов карточки НСО в извлечении карточки не перечислены —
-**не выдумывать**, читать при реализации.
+(integer, по умолчанию 1). Ответ: `minimumBalances[]`, `_links[]` (`next` отсутствует на
+последней странице). `minimumBalances[]` (`MinimumBalance`, обязательны `externalId`,
+`account`, `productNumber`, `currency`, `startDate`, `endDate`, `conclusionDate`, `rate`,
+`amount`): `externalId` (`uuid` — внешний идентификатор НСО), `account` (номер счёта,
+`maxLength: 22`), `productNumber`, `currency`, `startDate`, `endDate`, `conclusionDate`
+(дата заключения НСО), `rate` (`number` — ставка НСО), `amount` (`number` — сумма НСО).
 
 `POST /fintech/api/v2/placement/minimum-balance/application/interest-rate` — scope
 `MINIMUMBALANCE_REQUEST`; ответ `201`: `externalId`, `docNumber`, `docDate`, `bankStatus`,
 `bankComment`, `documentVersion`. Карточка прямо говорит: для **неподписанного** заявления
 нужно отправить запрос **без объекта `digestSignatures`**; подписанный документ требует
 `certificateUuid` + `base64Encoded` по дайджесту.
+
+`POST /fintech/api/v2/placement/minimum-balance/application`
+(`open-minimum-balance-on-individual-terms-v-2`) — заявление на НСО **на основании ПКП**:
+обязательны `account`, `pkpId` (`maxLength: 30`), `externalId`, `accountReturn` (в отличие от
+депозита `replenishmentType` в обязательных нет); ответ `201` (`FintechPlacementApplicationRs`) —
+`externalId`, `docNumber`, `docDate`, `bankStatus`, `bankComment`, `documentVersion`. Детальные
+формы: `GET /fintech/api/v1/placement/minimum-balance/application/{externalId}`
+(`get-open-minimum-balance-detail`, `FintechMinimumBalanceDetail`) — `minimumBalanceAmount`,
+`minimumBalanceTermDate` (дата списания), `minimumBalanceEndDate`, `rate`, `term`,
+`paymentPeriodCode`, `product`, `organizationData`; `GET /fintech/api/v1/placement/minimum-balance/{externalId}`
+(`get-minimum-balance`, `FintechMinimumBalance`) — `registerDate`, `productInfo`
+(`beginDate`/`endDate`/`bankStatus`/`rate`/`recallRate`/`term`/`paymentPeriodCode`),
+`organizationData`.
+
+`POST /fintech/api/v1/placement/minimum-balance/revoke` (`revoke-minimum-balance`) — заявление
+на **аннулирование** НСО: обязательны `externalId` (новый UUID создаваемого заявления),
+`revokeExternalId` (идентификатор аннулируемого заявления НСО), `operationTypeCode` (enum
+**только `ANNULMENT_PERMBALANCE`**); `digestSignatures[]` по желанию. Ответ `201`: `externalId`
+(`GUID документа`), `docNumber`, `docDate`, `bankStatus`, `bankComment`. Детальная форма —
+`GET /fintech/api/v1/placement/minimum-balance/revoke/{externalId}` (`get-revoke-minimum-balance`,
+`FintechGetRevokePlacementDetail`): `revokeExternalId`, `recallDate`, `recallRate`,
+`operationTypeCode`, `documentVersion`. **У НСО отзыва (`RECALL`) нет — только аннулирование**
+(в отличие от депозита, где `ANNULMENT_DEPOSIT` и `RECALL`).
 
 ## Что здесь `[БЛОКНЕР]` (и почему)
 1. **Открытие/отзыв размещения** — `POST open-*`/`POST revoke-*` требуют дайджест и ЭП
