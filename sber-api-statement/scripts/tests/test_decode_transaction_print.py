@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,9 @@ class Transport(object):
 class TestDecode(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="sber-statement-test-")
+        # каталог с артефактами живёт только в этом тесте, иначе после suites
+        # в %TEMP% остаются pdf-формы операций
+        self.addCleanup(shutil.rmtree, self.dir, True)
 
     def decode(self, transport, **kwargs):
         return decode_transaction_print(OPERATION_ID, ACCOUNT, DATE,
@@ -111,6 +115,7 @@ class TestReferenceIdSurvivesMasking(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="sber-statement-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
         os.environ["SBERAPI_ACCESS_TOKEN"] = TOKEN
         self.addCleanup(os.environ.pop, "SBERAPI_ACCESS_TOKEN", None)
 

@@ -15,13 +15,13 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import sber_http  # noqa: E402  (импорт после настройки sys.path)
 import print_statement as print_module  # noqa: E402
 from print_statement import ChainError, print_statement  # noqa: E402
 
@@ -85,6 +85,9 @@ class Transport(object):
 class _Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="sber-statement-test-")
+        # каталог с артефактами живёт только в этом тесте, иначе после suites
+        # в %TEMP% остаются pdf/zip-файлы выписок
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.clock = Clock()
 
     def run_chain(self, transport, **kwargs):

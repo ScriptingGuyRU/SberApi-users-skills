@@ -302,7 +302,7 @@ curl -sS … "$SBERAPI_BASE_URL/fintech/api/v1/placement/deposit/application/<ex
 - `references/methods.md` — карточки домена: MCP-сервер placement (4 тула, адрес,
   скоупы, лимиты 5/с и 1/с, verbatim-валидации дат/сумм/счетов, отсутствие схем ответов
   и разметочные особенности страниц) и REST-обзор продукта (18 методов: **все пути сверены
-  офлайн по карточкам `product-contracts/placement`**, поля `commercialoffers`/`interest-rate`/
+  офлайн по официальным `.md`-карточкам методов**, поля `commercialoffers`/`interest-rate`/
   `deposit`/`minimum-balance`/заявок; пометка «не проверялось» осталась только за живыми ключами
   ответа MCP-тулов); в шапке каждой карточки — официальный `.md`-источник.
 - `chains.md` здесь нет: цепочка короткая (ПКП/автокотировка → таблица → человек),

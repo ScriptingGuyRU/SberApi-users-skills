@@ -7,9 +7,9 @@
 json_body тем объектом, который скилл послал в тело). Ошибок из сети моки не
 бросают — `retries` в цепочке нет, а 4xx/5xx возвращаются как есть.
 
-Форму ответов беру из архива контрактов:
-`product-contracts/traffic-lights/traffic-lights-post.md`,
-`product-contracts/pdf-printform/{post-report-link,get-report-file}.md`.
+Формы ответов взяты из официальных `.md`-карточек методов:
+`traffic-lights-post`, `post-report-link`, `get-report-file`
+(https://developers.sber.ru/docs/ru/sber-api/specifications/).
 
 Запуск из корня коллекции:
     python -m unittest discover -s sber-api-counterparty-check/scripts/tests -v

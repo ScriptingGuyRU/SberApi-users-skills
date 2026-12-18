@@ -76,8 +76,10 @@ def _masked_join(parts):
     referenceId — именно его спрашивает поддержка (references/methods.md).
     Тот же паттерн, что в sber-api-payments/scripts/qr_confirm.py; импорт из
     соседнего скилла не делается — скиллы самодостаточны.
+    Разделитель частей — «; » (эталон qr_confirm): «, » встречается в тексте
+    `message` банка и сливается с ним, «; » читается как граница части всегда.
     """
-    return ", ".join(mask(part) for part in parts)
+    return "; ".join(mask(part) for part in parts)
 
 
 def _json_body(body):
