@@ -48,28 +48,61 @@ def _transport_check(env):
     return {"name": "transport", "ok": True, "detail": detail}
 
 
-def _host_check(env, opener):
+def _host_check(env, opener, handshake):
     base = env.get("SBERAPI_BASE_URL", "").rstrip("/")
     if not base:
+        if env.get("SBERAPI_ENV") == "prod":
+            return {"name": "host", "ok": False,
+                    "detail": "prod-контур по SBERAPI_ENV запрещён для самопрогона: "
+                              "задайте ифт-хост через SBERAPI_BASE_URL"}
         return {"name": "host", "ok": True,
-                "detail": "SBERAPI_BASE_URL не задан — хост по SBERAPI_ENV"}
+                "detail": "SBERAPI_BASE_URL не задан — хост по SBERAPI_ENV (не prod)"}
     if "fintech.sberbank.ru" in base and "fintech-test" not in base and "testsbi" not in base:
         return {"name": "host", "ok": False,
-                "detail": "prod-конур (%s) запрещён для самопрогона: только ифт/песок" % base}
-    if not env.get("SBERAPI_PEM_PATH"):
-        return {"name": "host", "ok": True,
-                "detail": "PFX-транспорт: живой проб на прогоне (см. transport)"}
-    return _probe(base, env.get("SBERAPI_ACCESS_TOKEN", ""), env["SBERAPI_PEM_PATH"], opener)
+                "detail": "prod-контур (%s) запрещён для самопрогона: только ифт/песок" % base}
+    if env.get("SBERAPI_PEM_PATH"):
+        return _probe(base, env.get("SBERAPI_ACCESS_TOKEN", ""),
+                      env["SBERAPI_PEM_PATH"], env.get("SBERAPI_CA_BUNDLE", ""), opener)
+    return _tls_handshake_probe(base, env.get("SBERAPI_CA_BUNDLE", ""), handshake)
 
 
-def _probe(base_url, token, pem_path, opener):
+def _default_handshake(host, port, cafile):
+    import socket
+    import ssl
+    context = ssl.create_default_context(cafile=cafile or None)
+    sock = socket.create_connection((host, port), timeout=15)
+    try:
+        context.wrap_socket(sock, server_hostname=host)
+    finally:
+        sock.close()
+    return True
+
+
+def _tls_handshake_probe(base_url, cafile, handshake):
+    """PFX-транспорт: stdlib не парсит PKCS#12, поэтому живой mTLS-проб с
+    клиентским сертификатом делает первый прогон (sber_http). Здесь — TLS-handshake
+    до хоста с проверкой серверной цепочки по CA bundle: сеть и порт живы."""
+    from urllib.parse import urlparse
+    parsed = urlparse(base_url)
+    if handshake is None:
+        handshake = _default_handshake
+    try:
+        handshake(parsed.hostname, parsed.port or 443, cafile or None)
+    except OSError as exc:
+        return {"name": "host", "ok": False,
+                "detail": "TLS-handshake не прошёл: %s" % exc}
+    return {"name": "host", "ok": True,
+            "detail": "TLS-handshake прошёл; клиентский mTLS — на первом прогоне (sber_http)"}
+
+
+def _probe(base_url, token, pem_path, cafile, opener):
     import ssl
     import urllib.error
     import urllib.request
     if opener is None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_cert_chain(pem_path)
-        context.load_verify_locations(os.environ.get("SBERAPI_CA_BUNDLE", ""))
+        context.load_verify_locations(cafile)
 
         def opener(request, timeout=None, context=None):
             return urllib.request.urlopen(request, timeout=timeout, context=context)
@@ -103,7 +136,7 @@ def _out_check():
         return {"name": "out", "ok": False, "detail": "out/: %s" % exc}
 
 
-def build_report(env=None, py_version=None, opener=None):
+def build_report(env=None, py_version=None, opener=None, handshake=None):
     """Собирает отчёт готовности. Секретные значения в отчёт не попадают."""
     env = os.environ if env is None else env
     py_version = sys.version_info[:2] if py_version is None else py_version
@@ -117,7 +150,7 @@ def build_report(env=None, py_version=None, opener=None):
             continue  # проверка значения выше
         checks.append(_env_check(env, name))
     checks.append(_transport_check(env))
-    checks.append(_host_check(env, opener))
+    checks.append(_host_check(env, opener, handshake))
     checks.append(_python_check(py_version))
     checks.append(_out_check())
     return {"checks": checks, "ready": all(c["ok"] for c in checks)}

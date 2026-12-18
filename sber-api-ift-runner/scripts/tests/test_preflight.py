@@ -96,6 +96,48 @@ class TestBuildReport(unittest.TestCase):
         host = [c for c in report["checks"] if c["name"] == "host"][0]
         self.assertFalse(host["ok"])
 
+    def test_prod_env_without_base_url_rejected(self):
+        env = make_env(SBERAPI_ENV="prod")
+        del env["SBERAPI_BASE_URL"]
+        report = preflight.build_report(env, (3, 11), ok_opener)
+        self.assertFalse(report["ready"])
+        host = [c for c in report["checks"] if c["name"] == "host"][0]
+        self.assertFalse(host["ok"])
+        self.assertIn("prod", host["detail"])
+
+    def test_pfx_tls_handshake_failure(self):
+        env = make_env()
+        del env["SBERAPI_PEM_PATH"]
+        env["SBERAPI_PFX_PATH"] = "/c/a.pfx"
+        env["SBERAPI_PFX_PASSWORD"] = "pw"
+
+        def broken_handshake(host, port, cafile):
+            raise OSError("handshake refused")
+
+        report = preflight.build_report(env, (3, 11), ok_opener,
+                                        handshake=broken_handshake)
+        self.assertFalse(report["ready"])
+        host = [c for c in report["checks"] if c["name"] == "host"][0]
+        self.assertFalse(host["ok"])
+
+    def test_pfx_tls_handshake_ok(self):
+        env = make_env()
+        del env["SBERAPI_PEM_PATH"]
+        env["SBERAPI_PFX_PATH"] = "/c/a.pfx"
+        env["SBERAPI_PFX_PASSWORD"] = "pw"
+        calls = []
+
+        def ok_handshake(host, port, cafile):
+            calls.append((host, port))
+            return True
+
+        report = preflight.build_report(env, (3, 11), ok_opener,
+                                        handshake=ok_handshake)
+        self.assertTrue(report["ready"])
+        host = [c for c in report["checks"] if c["name"] == "host"][0]
+        self.assertTrue(host["ok"])
+        self.assertEqual(1, len(calls))
+
     def test_out_dir_created(self):
         cwd = os.getcwd()
         tmp = tempfile.mkdtemp(prefix="sber-ift-preflight-")
